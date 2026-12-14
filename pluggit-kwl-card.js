@@ -1,0 +1,1039 @@
+/**
+ * Pluggit KWL Card for Home Assistant (HACS / Lovelace Custom Card)
+ * Visualisiert das Pluggit Wohnraumlüftungsgerät (Modbus TCP) mit Luftstrom-Animationen,
+ * Rotoren, Wärmerückgewinnung, Filterstatus & direkter Steuerung.
+ */
+
+const CARD_VERSION = "1.0.0";
+
+console.info(
+  `%c PLUGGIT-KWL-CARD %c v${CARD_VERSION} `,
+  "color: #0b0f17; background: #38bdf8; font-weight: 700;",
+  "color: #38bdf8; background: #1e293b; font-weight: 700;"
+);
+
+const DEFAULT_ENTITIES = {
+  fan_out: "sensor.drehzahl_luefter_1_out",
+  fan_in: "sensor.drehzahl_luefter_2_in",
+  temp_t1: "sensor.aussentemperatur_out_t1",
+  temp_t2: "sensor.vorlauftemperatur_in_t2",
+  temp_t3: "sensor.ablufttemperatur_in_t3",
+  temp_t4: "sensor.ablufttemperatur_out_t4",
+  set_mode: "sensor.pluggit_set_status_mode",
+  fan_speed: "sensor.luefterstufe",
+  servo_flow: "sensor.servo_flow",
+  pluggit_mode: "sensor.pluggit_mode",
+  alarm: "sensor.aktiver_alarm",
+  filter_remaining: "sensor.filterwechsel_in",
+  filter_lifetime: "sensor.filter_lebenszeit",
+  filter_dirt: "sensor.filter_verschmutzungsgrad",
+  filter_reset: "sensor.filter_reset",
+  work_hours: "sensor.arbeitzzeit"
+};
+
+const MODES_MAP = {
+  0: "Standby",
+  1: "Manuell",
+  2: "Bedarf (Demand)",
+  3: "Wochenprogramm",
+  4: "Servo-Flow",
+  5: "Abwesend",
+  6: "Sommer",
+  7: "Kamin",
+  8: "Nachtkühlung"
+};
+
+class PluggitKwlCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._config = {};
+    this._hass = null;
+    this._rendered = false;
+  }
+
+  static getConfigElement() {
+    return document.createElement("pluggit-kwl-card-editor");
+  }
+
+  static getStubConfig() {
+    return {
+      title: "Pluggit Wohnraumlüftung",
+      modbus_hub: "pluggit",
+      modbus_slave: 1,
+      show_servo_flow: false,
+      show_work_hours: true,
+      entities: { ...DEFAULT_ENTITIES }
+    };
+  }
+
+  setConfig(config) {
+    if (!config) {
+      throw new Error("Ungültige Konfiguration für Pluggit KWL Card");
+    }
+    this._config = {
+      title: config.title || "Pluggit Wohnraumlüftung",
+      modbus_hub: config.modbus_hub || "pluggit",
+      modbus_slave: config.modbus_slave !== undefined ? Number(config.modbus_slave) : 1,
+      show_servo_flow: config.show_servo_flow === true,
+      show_work_hours: config.show_work_hours !== false,
+      entities: {
+        ...DEFAULT_ENTITIES,
+        ...(config.entities || {})
+      }
+    };
+    if (this._hass) {
+      this._update();
+    }
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (!this._rendered) {
+      this._renderSkeleton();
+      this._rendered = true;
+    }
+    this._update();
+  }
+
+  getCardSize() {
+    return 7;
+  }
+
+  _getVal(key, fallback = null) {
+    if (!this._hass || !this._config.entities) return fallback;
+    const entityId = this._config.entities[key];
+    if (!entityId) return fallback;
+    const stateObj = this._hass.states[entityId];
+    if (!stateObj || stateObj.state === "unknown" || stateObj.state === "unavailable") {
+      return fallback;
+    }
+    const num = parseFloat(stateObj.state);
+    return isNaN(num) ? stateObj.state : num;
+  }
+
+  _writeModbusRegister(address, value) {
+    if (!this._hass) return;
+    const hub = this._config.modbus_hub || "pluggit";
+    const slave = this._config.modbus_slave || 1;
+    this._hass.callService("modbus", "write_register", {
+      hub: hub,
+      slave: slave,
+      address: Number(address),
+      value: Number(value)
+    });
+  }
+
+  _handleFanSpeedClick(level) {
+    // Register 324: Luefterstufe
+    this._writeModbusRegister(324, level);
+  }
+
+  _handleModeClick(modeCode) {
+    // Register 168: Pluggit Set Status Mode
+    this._writeModbusRegister(168, modeCode);
+  }
+
+  _handleFilterReset() {
+    if (confirm("Filter-Timer wirklich zurücksetzen? (Schreibt Wert 1 auf Modbus Register 558)")) {
+      this._writeModbusRegister(558, 1);
+    }
+  }
+
+  _renderSkeleton() {
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host {
+          display: block;
+          --bg-card: #111318;
+          --bg-panel: #191d26;
+          --bg-panel-hover: #222733;
+          --border-subtle: rgba(255, 255, 255, 0.08);
+          --text-main: #f1f5f9;
+          --text-muted: #94a3b8;
+          --t1-color: #38bdf8;
+          --t2-color: #fb923c;
+          --t3-color: #f87171;
+          --t4-color: #818cf8;
+          --accent-ok: #10b981;
+          --accent-warn: #f59e0b;
+          --accent-err: #ef4444;
+        }
+
+        ha-card {
+          background: var(--bg-card);
+          color: var(--text-main);
+          border-radius: 18px;
+          border: 1px solid var(--border-subtle);
+          padding: 18px;
+          font-family: var(--paper-font-body1_-_font-family, system-ui, -apple-system, sans-serif);
+          box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+          overflow: hidden;
+        }
+
+        .header {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          margin-bottom: 14px;
+          gap: 10px;
+          flex-wrap: wrap;
+        }
+
+        .title-group {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+        }
+
+        .title {
+          font-size: 1.1rem;
+          font-weight: 700;
+          letter-spacing: -0.01em;
+          color: var(--text-main);
+        }
+
+        .badges {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+
+        .badge {
+          font-size: 0.74rem;
+          font-weight: 600;
+          padding: 4px 10px;
+          border-radius: 999px;
+          background: var(--bg-panel);
+          border: 1px solid var(--border-subtle);
+          color: var(--text-muted);
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+        }
+
+        .badge.ok {
+          color: #34d399;
+          background: rgba(16, 185, 129, 0.12);
+          border-color: rgba(16, 185, 129, 0.3);
+        }
+
+        .badge.alarm {
+          color: #fca5a5;
+          background: rgba(239, 68, 68, 0.18);
+          border-color: rgba(239, 68, 68, 0.45);
+          animation: pulseAlarm 1.5s infinite;
+        }
+
+        .badge.mode {
+          color: #7dd3fc;
+          background: rgba(56, 189, 248, 0.12);
+          border-color: rgba(56, 189, 248, 0.25);
+        }
+
+        @keyframes pulseAlarm {
+          0%, 100% { opacity: 1; }
+          50% { opacity: 0.65; }
+        }
+
+        /* Wärmetauscher SVG Bühne */
+        .exchanger-box {
+          background: radial-gradient(circle at 50% 50%, #1c2230 0%, #13161e 100%);
+          border: 1px solid var(--border-subtle);
+          border-radius: 14px;
+          padding: 10px;
+          margin-bottom: 14px;
+          position: relative;
+        }
+
+        svg.kwl-svg {
+          width: 100%;
+          height: auto;
+          display: block;
+          max-height: 245px;
+        }
+
+        .flow-line {
+          fill: none;
+          stroke-width: 7;
+          stroke-linecap: round;
+          opacity: 0.28;
+        }
+
+        .flow-dash {
+          fill: none;
+          stroke-width: 3;
+          stroke-linecap: round;
+          stroke-dasharray: 8 14;
+          animation: dashMove var(--flow-dur, 2s) linear infinite;
+        }
+
+        .flow-paused .flow-dash,
+        .flow-paused .particle {
+          animation-play-state: paused;
+          opacity: 0.15;
+        }
+
+        @keyframes dashMove {
+          to {
+            stroke-dashoffset: -44;
+          }
+        }
+
+        .rotor-spin {
+          transform-box: fill-box;
+          transform-origin: center;
+          animation: spinRotor var(--rotor-dur, 1.5s) linear infinite;
+        }
+
+        .rotor-stopped {
+          animation-play-state: paused;
+        }
+
+        @keyframes spinRotor {
+          from { transform: rotate(0deg); }
+          to { transform: rotate(360deg); }
+        }
+
+        /* Temperatur Grid */
+        .temp-grid {
+          display: grid;
+          grid-template-columns: repeat(4, 1fr);
+          gap: 8px;
+          margin-bottom: 14px;
+        }
+
+        @media (max-width: 520px) {
+          .temp-grid {
+            grid-template-columns: repeat(2, 1fr);
+          }
+        }
+
+        .temp-card {
+          background: var(--bg-panel);
+          border: 1px solid var(--border-subtle);
+          border-radius: 12px;
+          padding: 9px 10px;
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+        }
+
+        .temp-label {
+          font-size: 0.7rem;
+          font-weight: 600;
+          color: var(--text-muted);
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+        }
+
+        .temp-val {
+          font-size: 1.15rem;
+          font-weight: 700;
+          font-variant-numeric: tabular-nums;
+        }
+
+        .dot {
+          width: 8px;
+          height: 8px;
+          border-radius: 50%;
+          display: inline-block;
+        }
+
+        /* Lüfter &WRG Infoleiste */
+        .metrics-row {
+          display: grid;
+          grid-template-columns: repeat(3, 1fr);
+          gap: 8px;
+          margin-bottom: 14px;
+        }
+
+        .metric-box {
+          background: var(--bg-panel);
+          border: 1px solid var(--border-subtle);
+          border-radius: 12px;
+          padding: 9px 11px;
+        }
+
+        .metric-title {
+          font-size: 0.69rem;
+          color: var(--text-muted);
+          margin-bottom: 3px;
+        }
+
+        .metric-value {
+          font-size: 0.98rem;
+          font-weight: 700;
+          color: var(--text-main);
+          font-variant-numeric: tabular-nums;
+        }
+
+        /* Steuerungs-Sektionen */
+        .control-section {
+          background: var(--bg-panel);
+          border: 1px solid var(--border-subtle);
+          border-radius: 12px;
+          padding: 11px 12px;
+          margin-bottom: 10px;
+        }
+
+        .section-header {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          font-size: 0.76rem;
+          font-weight: 600;
+          color: var(--text-muted);
+          margin-bottom: 8px;
+        }
+
+        .speed-buttons {
+          display: grid;
+          grid-template-columns: repeat(5, 1fr);
+          gap: 6px;
+        }
+
+        .btn {
+          background: #12151d;
+          color: var(--text-main);
+          border: 1px solid var(--border-subtle);
+          border-radius: 9px;
+          padding: 8px 4px;
+          font-size: 0.82rem;
+          font-weight: 600;
+          cursor: pointer;
+          transition: all 0.16s ease;
+          text-align: center;
+        }
+
+        .btn:hover {
+          background: var(--bg-panel-hover);
+          border-color: rgba(255, 255, 255, 0.2);
+        }
+
+        .btn.active {
+          background: linear-gradient(135deg, #0284c7, #38bdf8);
+          color: #08101c;
+          border-color: #7dd3fc;
+          font-weight: 700;
+          box-shadow: 0 0 14px rgba(56, 189, 248, 0.35);
+        }
+
+        .mode-buttons {
+          display: grid;
+          grid-template-columns: repeat(4, 1fr);
+          gap: 6px;
+        }
+
+        @media (max-width: 460px) {
+          .mode-buttons {
+            grid-template-columns: repeat(2, 1fr);
+          }
+        }
+
+        .btn-mode.active {
+          background: linear-gradient(135deg, #ea580c, #fb923c);
+          color: #130902;
+          border-color: #fdba74;
+          box-shadow: 0 0 12px rgba(251, 146, 60, 0.35);
+        }
+
+        /* Filter & Footer */
+        .filter-bar-wrap {
+          width: 100%;
+          height: 8px;
+          background: #0f1218;
+          border-radius: 999px;
+          overflow: hidden;
+          margin: 6px 0 8px 0;
+          border: 1px solid var(--border-subtle);
+        }
+
+        .filter-bar-fill {
+          height: 100%;
+          background: linear-gradient(90deg, #10b981, #34d399);
+          border-radius: 999px;
+          transition: width 0.4s ease;
+        }
+
+        .filter-footer {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          font-size: 0.74rem;
+          color: var(--text-muted);
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+
+        .btn-reset {
+          background: rgba(239, 68, 68, 0.14);
+          color: #fca5a5;
+          border: 1px solid rgba(239, 68, 68, 0.3);
+          border-radius: 7px;
+          padding: 4px 10px;
+          font-size: 0.72rem;
+          font-weight: 600;
+          cursor: pointer;
+          transition: background 0.15s;
+        }
+
+        .btn-reset:hover {
+          background: rgba(239, 68, 68, 0.28);
+        }
+      </style>
+
+      <ha-card>
+        <div class="header">
+          <div class="title-group">
+            <span class="title" id="card-title">Pluggit Wohnraumlüftung</span>
+          </div>
+          <div class="badges">
+            <span class="badge mode" id="badge-mode">Modus: —</span>
+            <span class="badge" id="badge-servo" style="display:none;">Servo: —</span>
+            <span class="badge ok" id="badge-alarm">OK</span>
+          </div>
+        </div>
+
+        <!-- SVG Wärmetauscher & Luftströme -->
+        <div class="exchanger-box" id="exchanger-box">
+          <svg class="kwl-svg" viewBox="0 0 560 230" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="grad-fresh" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#38bdf8" />
+                <stop offset="50%" stop-color="#38bdf8" />
+                <stop offset="100%" stop-color="#fb923c" />
+              </linearGradient>
+              <linearGradient id="grad-exhaust" x1="100%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#f87171" />
+                <stop offset="50%" stop-color="#f87171" />
+                <stop offset="100%" stop-color="#818cf8" />
+              </linearGradient>
+              <radialGradient id="core-glow" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#fb923c" stop-opacity="0.24" />
+                <stop offset="65%" stop-color="#38bdf8" stop-opacity="0.10" />
+                <stop offset="100%" stop-color="#191d26" stop-opacity="0" />
+              </radialGradient>
+            </defs>
+
+            <!-- Wärmetauscher Hintergrund-Glow -->
+            <circle cx="280" cy="115" r="95" fill="url(#core-glow)" />
+
+            <!-- Kanal-Pfad 1: Außenluft T1 (links oben) -> Wärmetauscher -> Zuluft T2 (rechts unten) -->
+            <path id="path-supply" d="M 35 48 L 195 48 L 365 182 L 525 182" class="flow-line" stroke="url(#grad-fresh)" />
+            <path d="M 35 48 L 195 48 L 365 182 L 525 182" class="flow-dash" stroke="url(#grad-fresh)" />
+
+            <!-- Kanal-Pfad 2: Abluft T3 (rechts oben) -> Wärmetauscher -> Fortluft T4 (links unten) -->
+            <path id="path-extract" d="M 525 48 L 365 48 L 195 182 L 35 182" class="flow-line" stroke="url(#grad-exhaust)" />
+            <path d="M 525 48 L 365 48 L 195 182 L 35 182" class="flow-dash" stroke="url(#grad-exhaust)" />
+
+            <!-- Animierte Luftpartikel Supply (T1 -> T2) -->
+            <circle r="4" fill="#38bdf8" class="particle">
+              <animateMotion dur="2.6s" repeatCount="indefinite" path="M 35 48 L 195 48 L 365 182 L 525 182" />
+            </circle>
+            <circle r="4" fill="#fb923c" class="particle">
+              <animateMotion dur="2.6s" begin="1.3s" repeatCount="indefinite" path="M 35 48 L 195 48 L 365 182 L 525 182" />
+            </circle>
+
+            <!-- Animierte Luftpartikel Extract (T3 -> T4) -->
+            <circle r="4" fill="#f87171" class="particle">
+              <animateMotion dur="2.6s" repeatCount="indefinite" path="M 525 48 L 365 48 L 195 182 L 35 182" />
+            </circle>
+            <circle r="4" fill="#818cf8" class="particle">
+              <animateMotion dur="2.6s" begin="1.3s" repeatCount="indefinite" path="M 525 48 L 365 48 L 195 182 L 35 182" />
+            </circle>
+
+            <!-- Kreuzgegenstrom-Wärmetauscher Kern (Mitte) -->
+            <g transform="translate(280, 115)">
+              <polygon points="0,-54 54,0 0,54 -54,0" fill="#181d27" stroke="#475569" stroke-width="2.5" />
+              <line x1="-27" y1="-27" x2="27" y2="27" stroke="#38bdf8" stroke-width="1.5" stroke-opacity="0.55" />
+              <line x1="-14" y1="-40" x2="40" y2="14" stroke="#fb923c" stroke-width="1.5" stroke-opacity="0.55" />
+              <line x1="-40" y1="-14" x2="14" y2="40" stroke="#38bdf8" stroke-width="1.5" stroke-opacity="0.55" />
+              <line x1="27" y1="-27" x2="-27" y2="27" stroke="#f87171" stroke-width="1.5" stroke-opacity="0.55" />
+              <line x1="14" y1="-40" x2="-40" y2="14" stroke="#818cf8" stroke-width="1.5" stroke-opacity="0.55" />
+              <line x1="40" y1="-14" x2="-14" y2="40" stroke="#f87171" stroke-width="1.5" stroke-opacity="0.55" />
+              <rect x="-24" y="-11" width="48" height="22" rx="6" fill="#0f131a" stroke="rgba(255,255,255,0.15)" />
+              <text id="svg-wrg" x="0" y="4" text-anchor="middle" fill="#f8fafc" font-size="11" font-weight="700">--%</text>
+            </g>
+
+            <!-- Rotor Lüfter 2 IN (Zuluft rechts unten) -->
+            <g transform="translate(432, 182)">
+              <circle r="19" fill="#131720" stroke="#fb923c" stroke-width="2" />
+              <g id="rotor-in" class="rotor-spin">
+                <path d="M0,-14 C5,-6 5,-2 0,0 C-5,-2 -5,-6 0,-14 Z" fill="#fb923c" />
+                <path d="M14,0 C6,5 2,5 0,0 C2,-5 6,-5 14,0 Z" fill="#fb923c" />
+                <path d="M0,14 C-5,6 -5,2 0,0 C5,2 5,6 0,14 Z" fill="#fb923c" />
+                <path d="M-14,0 C-6,-5 -2,-5 0,0 C-2,5 -6,5 -14,0 Z" fill="#fb923c" />
+              </g>
+              <circle r="3.5" fill="#f8fafc" />
+              <text x="0" y="31" text-anchor="middle" fill="#cbd5e1" font-size="9.5" font-weight="600" id="svg-fan-in">IN: -- rpm</text>
+            </g>
+
+            <!-- Rotor Lüfter 1 OUT (Fortluft links unten) -->
+            <g transform="translate(128, 182)">
+              <circle r="19" fill="#131720" stroke="#818cf8" stroke-width="2" />
+              <g id="rotor-out" class="rotor-spin">
+                <path d="M0,-14 C5,-6 5,-2 0,0 C-5,-2 -5,-6 0,-14 Z" fill="#818cf8" />
+                <path d="M14,0 C6,5 2,5 0,0 C2,-5 6,-5 14,0 Z" fill="#818cf8" />
+                <path d="M0,14 C-5,6 -5,2 0,0 C5,2 5,6 0,14 Z" fill="#818cf8" />
+                <path d="M-14,0 C-6,-5 -2,-5 0,0 C-2,5 -6,5 -14,0 Z" fill="#818cf8" />
+              </g>
+              <circle r="3.5" fill="#f8fafc" />
+              <text x="0" y="31" text-anchor="middle" fill="#cbd5e1" font-size="9.5" font-weight="600" id="svg-fan-out">OUT: -- rpm</text>
+            </g>
+
+            <!-- Temperatur Labels im SVG -->
+            <!-- T1 Außenluft (Oben Links) -->
+            <g transform="translate(18, 14)">
+              <rect width="108" height="26" rx="7" fill="#0f172a" stroke="#38bdf8" stroke-width="1.2" />
+              <text id="svg-t1" x="54" y="17" text-anchor="middle" fill="#38bdf8" font-size="11.5" font-weight="700">T1: -- °C</text>
+            </g>
+
+            <!-- T3 Abluft (Oben Rechts) -->
+            <g transform="translate(434, 14)">
+              <rect width="108" height="26" rx="7" fill="#1f1216" stroke="#f87171" stroke-width="1.2" />
+              <text id="svg-t3" x="54" y="17" text-anchor="middle" fill="#f87171" font-size="11.5" font-weight="700">T3: -- °C</text>
+            </g>
+
+            <!-- T4 Fortluft (Unten Links) -->
+            <g transform="translate(18, 196)">
+              <rect width="84" height="24" rx="7" fill="#151629" stroke="#818cf8" stroke-width="1.2" />
+              <text id="svg-t4" x="42" y="16" text-anchor="middle" fill="#818cf8" font-size="11" font-weight="700">T4: -- °C</text>
+            </g>
+
+            <!-- T2 Zuluft (Unten Rechts) -->
+            <g transform="translate(458, 196)">
+              <rect width="84" height="24" rx="7" fill="#21160d" stroke="#fb923c" stroke-width="1.2" />
+              <text id="svg-t2" x="42" y="16" text-anchor="middle" fill="#fb923c" font-size="11" font-weight="700">T2: -- °C</text>
+            </g>
+          </svg>
+        </div>
+
+        <!-- 4 Temperaturfühler Karten -->
+        <div class="temp-grid">
+          <div class="temp-card">
+            <div class="temp-label"><span>Außen (T1)</span><span class="dot" style="background:var(--t1-color)"></span></div>
+            <div class="temp-val" style="color:var(--t1-color)" id="val-t1">-- °C</div>
+          </div>
+          <div class="temp-card">
+            <div class="temp-label"><span>Zuluft (T2)</span><span class="dot" style="background:var(--t2-color)"></span></div>
+            <div class="temp-val" style="color:var(--t2-color)" id="val-t2">-- °C</div>
+          </div>
+          <div class="temp-card">
+            <div class="temp-label"><span>Abluft (T3)</span><span class="dot" style="background:var(--t3-color)"></span></div>
+            <div class="temp-val" style="color:var(--t3-color)" id="val-t3">-- °C</div>
+          </div>
+          <div class="temp-card">
+            <div class="temp-label"><span>Fortluft (T4)</span><span class="dot" style="background:var(--t4-color)"></span></div>
+            <div class="temp-val" style="color:var(--t4-color)" id="val-t4">-- °C</div>
+          </div>
+        </div>
+
+        <!-- Lüfterdrehzahlen & WRG -->
+        <div class="metrics-row">
+          <div class="metric-box">
+            <div class="metric-title">Lüfter 2 (Zuluft IN)</div>
+            <div class="metric-value" id="val-fan-in">-- rpm</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-title">Lüfter 1 (Fortluft OUT)</div>
+            <div class="metric-value" id="val-fan-out">-- rpm</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-title">Wärmerückgewinnung</div>
+            <div class="metric-value" id="val-wrg">-- %</div>
+          </div>
+        </div>
+
+        <!-- Steuerung: Lüfterstufe (Register 324) -->
+        <div class="control-section">
+          <div class="section-header">
+            <span>Lüfterstufe (Register 324)</span>
+            <span id="label-speed">Stufe: —</span>
+          </div>
+          <div class="speed-buttons" id="speed-buttons">
+            <button class="btn" data-speed="0">Aus</button>
+            <button class="btn" data-speed="1">1</button>
+            <button class="btn" data-speed="2">2</button>
+            <button class="btn" data-speed="3">3</button>
+            <button class="btn" data-speed="4">4</button>
+          </div>
+        </div>
+
+        <!-- Steuerung: Betriebsmodus (Register 168) -->
+        <div class="control-section">
+          <div class="section-header">
+            <span>Betriebsmodus (Register 168)</span>
+            <span id="label-set-mode">Aktiv: —</span>
+          </div>
+          <div class="mode-buttons" id="mode-buttons">
+            <button class="btn btn-mode" data-mode="1">Manuell</button>
+            <button class="btn btn-mode" data-mode="2">Bedarf</button>
+            <button class="btn btn-mode" data-mode="3">Woche</button>
+            <button class="btn btn-mode" data-mode="5">Abwesend</button>
+          </div>
+        </div>
+
+        <!-- Filterstatus & Betriebsstunden -->
+        <div class="control-section" style="margin-bottom: 0;">
+          <div class="section-header">
+            <span>Filterstatus (<span id="val-filter-days">--</span> / <span id="val-filter-life">--</span> Tage)</span>
+            <span id="val-filter-dirt">Status: --</span>
+          </div>
+          <div class="filter-bar-wrap">
+            <div class="filter-bar-fill" id="filter-bar-fill" style="width: 0%;"></div>
+          </div>
+          <div class="filter-footer">
+            <span id="val-work-hours">Betriebszeit: -- h</span>
+            <button class="btn-reset" id="btn-filter-reset">Filter Reset (Reg 558)</button>
+          </div>
+        </div>
+      </ha-card>
+    `;
+
+    // Event Listeners für Buttons
+    this.shadowRoot.querySelectorAll("#speed-buttons .btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const level = Number(btn.getAttribute("data-speed"));
+        this._handleFanSpeedClick(level);
+      });
+    });
+
+    this.shadowRoot.querySelectorAll("#mode-buttons .btn-mode").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = Number(btn.getAttribute("data-mode"));
+        this._handleModeClick(mode);
+      });
+    });
+
+    this.shadowRoot.getElementById("btn-filter-reset").addEventListener("click", () => {
+      this._handleFilterReset();
+    });
+  }
+
+  _update() {
+    if (!this._rendered || !this._hass) return;
+    const sr = this.shadowRoot;
+
+    // Titel
+    sr.getElementById("card-title").textContent = this._config.title;
+
+    // Messwerte auslesen
+    const t1 = this._getVal("temp_t1");
+    const t2 = this._getVal("temp_t2");
+    const t3 = this._getVal("temp_t3");
+    const t4 = this._getVal("temp_t4");
+    const fanOut = this._getVal("fan_out");
+    const fanIn = this._getVal("fan_in");
+    const speed = this._getVal("fan_speed");
+    const pluggitMode = this._getVal("pluggit_mode");
+    const setMode = this._getVal("set_mode");
+    const servoFlow = this._getVal("servo_flow");
+    const alarm = this._getVal("alarm");
+    const filterRem = this._getVal("filter_remaining");
+    const filterLife = this._getVal("filter_lifetime", 180);
+    const filterDirt = this._getVal("filter_dirt");
+    const workHours = this._getVal("work_hours");
+
+    // Temperaturen setzen
+    const fmtTemp = (v) => (typeof v === "number" ? `${v.toFixed(1)} °C` : "-- °C");
+    sr.getElementById("val-t1").textContent = fmtTemp(t1);
+    sr.getElementById("val-t2").textContent = fmtTemp(t2);
+    sr.getElementById("val-t3").textContent = fmtTemp(t3);
+    sr.getElementById("val-t4").textContent = fmtTemp(t4);
+
+    sr.getElementById("svg-t1").textContent = typeof t1 === "number" ? `T1: ${t1.toFixed(1)}°C` : "T1: --°C";
+    sr.getElementById("svg-t2").textContent = typeof t2 === "number" ? `T2: ${t2.toFixed(1)}°C` : "T2: --°C";
+    sr.getElementById("svg-t3").textContent = typeof t3 === "number" ? `T3: ${t3.toFixed(1)}°C` : "T3: --°C";
+    sr.getElementById("svg-t4").textContent = typeof t4 === "number" ? `T4: ${t4.toFixed(1)}°C` : "T4: --°C";
+
+    // WRG Berechnung: (T2 - T1) / (T3 - T1) * 100
+    let wrgText = "-- %";
+    if (typeof t1 === "number" && typeof t2 === "number" && typeof t3 === "number" && Math.abs(t3 - t1) > 1.5) {
+      const eff = Math.max(0, Math.min(100, Math.round(((t2 - t1) / (t3 - t1)) * 100)));
+      wrgText = `${eff} %`;
+    }
+    sr.getElementById("val-wrg").textContent = wrgText;
+    sr.getElementById("svg-wrg").textContent = wrgText.replace(" ", "");
+
+    // Lüfterdrehzahlen & Animationen
+    const fanInNum = typeof fanIn === "number" ? Math.round(fanIn) : null;
+    const fanOutNum = typeof fanOut === "number" ? Math.round(fanOut) : null;
+    sr.getElementById("val-fan-in").textContent = fanInNum !== null ? `${fanInNum} rpm` : "-- rpm";
+    sr.getElementById("val-fan-out").textContent = fanOutNum !== null ? `${fanOutNum} rpm` : "-- rpm";
+    sr.getElementById("svg-fan-in").textContent = fanInNum !== null ? `IN: ${fanInNum} rpm` : "IN: -- rpm";
+    sr.getElementById("svg-fan-out").textContent = fanOutNum !== null ? `OUT: ${fanOutNum} rpm` : "OUT: -- rpm";
+
+    const exchangerBox = sr.getElementById("exchanger-box");
+    const rotorIn = sr.getElementById("rotor-in");
+    const rotorOut = sr.getElementById("rotor-out");
+
+    const activeSpeed = typeof speed === "number" ? speed : (fanInNum > 0 || fanOutNum > 0 ? 2 : 0);
+    if (activeSpeed === 0 && (!fanInNum || fanInNum === 0)) {
+      exchangerBox.classList.add("flow-paused");
+      rotorIn.classList.add("rotor-stopped");
+      rotorOut.classList.add("rotor-stopped");
+    } else {
+      exchangerBox.classList.remove("flow-paused");
+      rotorIn.classList.remove("rotor-stopped");
+      rotorOut.classList.remove("rotor-stopped");
+      const flowDur = Math.max(0.7, 3.2 - activeSpeed * 0.55);
+      exchangerBox.style.setProperty("--flow-dur", `${flowDur.toFixed(2)}s`);
+      const rotorInDur = fanInNum > 0 ? Math.max(0.25, 1600 / fanInNum) : 1.2;
+      const rotorOutDur = fanOutNum > 0 ? Math.max(0.25, 1600 / fanOutNum) : 1.2;
+      rotorIn.style.setProperty("--rotor-dur", `${rotorInDur.toFixed(2)}s`);
+      rotorOut.style.setProperty("--rotor-dur", `${rotorOutDur.toFixed(2)}s`);
+    }
+
+    // Modus & Badges
+    const modeCode = typeof pluggitMode === "number" ? pluggitMode : setMode;
+    const modeName = MODES_MAP[modeCode] || (modeCode !== null ? `Code ${modeCode}` : "—");
+    sr.getElementById("badge-mode").textContent = `Modus: ${modeName}`;
+    sr.getElementById("label-set-mode").textContent = `Aktiv: ${modeName}`;
+
+    // Optionaler Servo Flow Badge (kein erzwungener Bypass!)
+    const servoBadge = sr.getElementById("badge-servo");
+    if (this._config.show_servo_flow && servoFlow !== null) {
+      servoBadge.style.display = "inline-flex";
+      servoBadge.textContent = `Servo Flow: ${servoFlow}`;
+    } else {
+      servoBadge.style.display = "none";
+    }
+
+    // Alarm Badge
+    const alarmBadge = sr.getElementById("badge-alarm");
+    if (typeof alarm === "number" && alarm > 0) {
+      alarmBadge.className = "badge alarm";
+      alarmBadge.textContent = `Alarm #${alarm}`;
+    } else {
+      alarmBadge.className = "badge ok";
+      alarmBadge.textContent = "Kein Alarm";
+    }
+
+    // Aktive Buttons hervorheben
+    sr.getElementById("label-speed").textContent = typeof speed === "number" ? `Stufe: ${speed}` : "Stufe: —";
+    sr.querySelectorAll("#speed-buttons .btn").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.getAttribute("data-speed")) === Number(speed));
+    });
+
+    sr.querySelectorAll("#mode-buttons .btn-mode").forEach((btn) => {
+      const m = Number(btn.getAttribute("data-mode"));
+      btn.classList.toggle("active", m === Number(modeCode));
+    });
+
+    // Filter & Betriebszeit
+    const remNum = typeof filterRem === "number" ? filterRem : 0;
+    const lifeNum = typeof filterLife === "number" && filterLife > 0 ? filterLife : 180;
+    const pct = Math.max(0, Math.min(100, Math.round((remNum / lifeNum) * 100)));
+
+    sr.getElementById("val-filter-days").textContent = typeof filterRem === "number" ? filterRem : "--";
+    sr.getElementById("val-filter-life").textContent = typeof filterLife === "number" ? filterLife : "--";
+    sr.getElementById("val-filter-dirt").textContent = filterDirt !== null ? `Statuscode: ${filterDirt}` : "Status: --";
+
+    const fillEl = sr.getElementById("filter-bar-fill");
+    fillEl.style.width = `${pct}%`;
+    if (pct < 15) {
+      fillEl.style.background = "linear-gradient(90deg, #ef4444, #f87171)";
+    } else if (pct < 35) {
+      fillEl.style.background = "linear-gradient(90deg, #f59e0b, #fbbf24)";
+    } else {
+      fillEl.style.background = "linear-gradient(90deg, #10b981, #34d399)";
+    }
+
+    const workEl = sr.getElementById("val-work-hours");
+    if (this._config.show_work_hours) {
+      workEl.style.display = "inline";
+      workEl.textContent = typeof workHours === "number" ? `Betriebszeit: ${Math.round(workHours)} h` : "Betriebszeit: -- h";
+    } else {
+      workEl.style.display = "none";
+    }
+  }
+}
+
+/**
+ * Visueller UI-Editor für Home Assistant (Lovelace Card Editor)
+ * Ermöglicht die Anpassung aller 16 Messpunkte direkt über die HA-Oberfläche!
+ */
+class PluggitKwlCardEditor extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._config = {};
+    this._hass = null;
+  }
+
+  setConfig(config) {
+    this._config = {
+      title: "Pluggit Wohnraumlüftung",
+      modbus_hub: "pluggit",
+      modbus_slave: 1,
+      show_servo_flow: false,
+      show_work_hours: true,
+      ...config,
+      entities: {
+        ...DEFAULT_ENTITIES,
+        ...(config.entities || {})
+      }
+    };
+    this._render();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+  }
+
+  _fireConfigChanged() {
+    const event = new CustomEvent("config-changed", {
+      detail: { config: this._config },
+      bubbles: true,
+      composed: true
+    });
+    this.dispatchEvent(event);
+  }
+
+  _render() {
+    const entityFields = [
+      { key: "temp_t1", label: "Außentemperatur T1 (Reg 133)" },
+      { key: "temp_t2", label: "Vorlauf/Zuluft T2 (Reg 135)" },
+      { key: "temp_t3", label: "Abluft In T3 (Reg 137)" },
+      { key: "temp_t4", label: "Fortluft Out T4 (Reg 139)" },
+      { key: "fan_out", label: "Drehzahl Lüfter 1 Out (Reg 101)" },
+      { key: "fan_in", label: "Drehzahl Lüfter 2 In (Reg 103)" },
+      { key: "fan_speed", label: "Lüfterstufe (Reg 324)" },
+      { key: "pluggit_mode", label: "Pluggit Mode Status (Reg 472)" },
+      { key: "set_mode", label: "Set Status Mode (Reg 168)" },
+      { key: "servo_flow", label: "Servo Flow (Reg 424)" },
+      { key: "alarm", label: "Aktiver Alarm (Reg 516)" },
+      { key: "filter_remaining", label: "Filterwechsel in Tagen (Reg 554)" },
+      { key: "filter_lifetime", label: "Filter Lebenszeit (Reg 556)" },
+      { key: "filter_dirt", label: "Filter Verschmutzungsgrad (Reg 612)" },
+      { key: "filter_reset", label: "Filter Reset (Reg 558)" },
+      { key: "work_hours", label: "Arbeitszeit in h (Reg 624)" }
+    ];
+
+    this.shadowRoot.innerHTML = `
+      <style>
+        .editor-wrap {
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+          padding: 8px 0;
+          font-family: system-ui, sans-serif;
+        }
+        .group-title {
+          font-weight: 700;
+          font-size: 0.9rem;
+          margin-top: 6px;
+          padding-bottom: 4px;
+          border-bottom: 1px solid var(--divider-color, #333);
+        }
+        .row {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+        .row-inline {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+        }
+        label {
+          font-size: 0.8rem;
+          color: var(--secondary-text-color, #aaa);
+        }
+        input[type="text"], input[type="number"] {
+          padding: 7px 10px;
+          border-radius: 6px;
+          border: 1px solid var(--divider-color, #444);
+          background: var(--card-background-color, #1c1f26);
+          color: var(--primary-text-color, #fff);
+          font-size: 0.85rem;
+        }
+      </style>
+      <div class="editor-wrap">
+        <div class="group-title">Allgemeine Einstellungen & Modbus</div>
+        <div class="row">
+          <label>Kartentitel</label>
+          <input type="text" id="cfg-title" value="${this._config.title || ""}" />
+        </div>
+        <div class="row">
+          <label>Modbus Hub Name (aus configuration.yaml)</label>
+          <input type="text" id="cfg-hub" value="${this._config.modbus_hub || "pluggit"}" />
+        </div>
+        <div class="row">
+          <label>Modbus Slave ID</label>
+          <input type="number" id="cfg-slave" value="${this._config.modbus_slave || 1}" />
+        </div>
+        <div class="row-inline">
+          <label>Servo Flow im Header anzeigen (Reg 424)</label>
+          <input type="checkbox" id="cfg-servo" ${this._config.show_servo_flow ? "checked" : ""} />
+        </div>
+        <div class="row-inline">
+          <label>Betriebsstunden anzeigen (Reg 624)</label>
+          <input type="checkbox" id="cfg-hours" ${this._config.show_work_hours ? "checked" : ""} />
+        </div>
+
+        <div class="group-title">Messpunkte (Entity-IDs individuell anpassen)</div>
+        ${entityFields
+          .map(
+            (f) => `
+          <div class="row">
+            <label>${f.label}</label>
+            <input type="text" data-entity-key="${f.key}" value="${this._config.entities[f.key] || ""}" />
+          </div>
+        `
+          )
+          .join("")}
+      </div>
+    `;
+
+    this.shadowRoot.getElementById("cfg-title").addEventListener("input", (e) => {
+      this._config = { ...this._config, title: e.target.value };
+      this._fireConfigChanged();
+    });
+    this.shadowRoot.getElementById("cfg-hub").addEventListener("input", (e) => {
+      this._config = { ...this._config, modbus_hub: e.target.value };
+      this._fireConfigChanged();
+    });
+    this.shadowRoot.getElementById("cfg-slave").addEventListener("input", (e) => {
+      this._config = { ...this._config, modbus_slave: Number(e.target.value) };
+      this._fireConfigChanged();
+    });
+    this.shadowRoot.getElementById("cfg-servo").addEventListener("change", (e) => {
+      this._config = { ...this._config, show_servo_flow: e.target.checked };
+      this._fireConfigChanged();
+    });
+    this.shadowRoot.getElementById("cfg-hours").addEventListener("change", (e) => {
+      this._config = { ...this._config, show_work_hours: e.target.checked };
+      this._fireConfigChanged();
+    });
+
+    this.shadowRoot.querySelectorAll("input[data-entity-key]").forEach((inp) => {
+      inp.addEventListener("input", (e) => {
+        const k = e.target.getAttribute("data-entity-key");
+        this._config = {
+          ...this._config,
+          entities: {
+            ...this._config.entities,
+            [k]: e.target.value
+          }
+        };
+        this._fireConfigChanged();
+      });
+    });
+  }
+}
+
+customElements.define("pluggit-kwl-card", PluggitKwlCard);
+customElements.define("pluggit-kwl-card-editor", PluggitKwlCardEditor);
+
+window.customCards = window.customCards || [];
+window.customCards.push({
+  type: "pluggit-kwl-card",
+  name: "Pluggit KWL Card",
+  description: "Animiertes Dashboard-Widget für Pluggit Wohnraumlüftungsgeräte (Modbus TCP) mit visueller Konfiguration.",
+  preview: true
+});

@@ -1,0 +1,6 @@
+{
+  "name": "Pluggit KWL Card",
+  "render_readme": true,
+  "filename": "pluggit-kwl-card.js",
+  "homeassistant": "2024.1.0"
+}
