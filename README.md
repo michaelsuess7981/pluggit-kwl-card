@@ -1,5 +1,9 @@
 # Pluggit KWL Card für Home Assistant (HACS)
 
+[![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
+[![GitHub Release](https://img.shields.io/github/v/release/michaelsuess7981/pluggit-kwl-card?style=for-the-badge&color=green)](https://github.com/michaelsuess7981/pluggit-kwl-card/releases)
+[![License](https://img.shields.io/github/license/michaelsuess7981/pluggit-kwl-card?style=for-the-badge)](LICENSE)
+
 Eine speziell für **Pluggit Wohnraumlüftungsgeräte (Modbus TCP)** entwickelte Custom Lovelace Card für Home Assistant mit Echtzeit-Luftstromanimationen, rotierenden Ventilatoren, automatischer Berechnung der Wärmerückgewinnung (WRG), Filterüberwachung und direkter Modbus-Steuerung.
 
 ## Wichtiger Hinweis zur Pluggit Modbus-Steuerung (v1.1.0)
