@@ -1,10 +1,11 @@
 /**
  * Pluggit KWL Card for Home Assistant (HACS / Lovelace Custom Card)
- * Visualisiert das Pluggit Wohnraumlüftungsgerät (Modbus TCP) mit Luftstrom-Animationen,
- * Rotoren, Wärmerückgewinnung, Filterstatus & direkter Steuerung.
+ * v1.1.0 - Behebt Modbus-Steuerung (Pluggit Bitmasken für Register 168,
+ * automatischer Wechsel in manuellen Modus vor Lüfterstufen-Änderung in Reg 324,
+ * Fehler-Toast & sofortiges Entity-Refresh).
  */
 
-const CARD_VERSION = "1.0.0";
+const CARD_VERSION = "1.1.0";
 
 console.info(
   `%c PLUGGIT-KWL-CARD %c v${CARD_VERSION} `,
@@ -31,7 +32,8 @@ const DEFAULT_ENTITIES = {
   work_hours: "sensor.arbeitzzeit"
 };
 
-const MODES_MAP = {
+// Anzeige-Mapping für Register 472 (Pluggit Mode Status)
+const STATUS_MODES_MAP = {
   0: "Standby",
   1: "Manuell",
   2: "Bedarf (Demand)",
@@ -43,6 +45,18 @@ const MODES_MAP = {
   8: "Nachtkühlung"
 };
 
+// Schreib-Bitmasken für Register 168 (40169 - Set Status Mode) laut Pluggit Modbus Spec
+// 0x0002 (2) = Demand, 0x0004 (4) = Manual, 0x0008 (8) = WeekProgram,
+// 0x0040 (64) = Fireplace, 0x0080 (128) = Away, 0x0800 (2048) = Summer
+const WRITE_MODE_BITMASKS = {
+  1: 4,     // Manuell -> Bit 2 (Wert 4)
+  2: 2,     // Bedarf -> Bit 1 (Wert 2)
+  3: 8,     // Wochenprogramm -> Bit 3 (Wert 8)
+  5: 128,   // Abwesend -> Bit 7 (Wert 128)
+  6: 2048,  // Sommer -> Bit 11 (Wert 2048)
+  7: 64     // Kamin -> Bit 6 (Wert 64)
+};
+
 class PluggitKwlCard extends HTMLElement {
   constructor() {
     super();
@@ -50,6 +64,7 @@ class PluggitKwlCard extends HTMLElement {
     this._config = {};
     this._hass = null;
     this._rendered = false;
+    this._toastTimer = null;
   }
 
   static getConfigElement() {
@@ -61,6 +76,11 @@ class PluggitKwlCard extends HTMLElement {
       title: "Pluggit Wohnraumlüftung",
       modbus_hub: "pluggit",
       modbus_slave: 1,
+      reg_fan_speed: 324,
+      reg_set_mode: 168,
+      reg_filter_reset: 558,
+      use_bitmask_mode: true,
+      auto_manual_on_speed: true,
       show_servo_flow: false,
       show_work_hours: true,
       entities: { ...DEFAULT_ENTITIES }
@@ -75,6 +95,11 @@ class PluggitKwlCard extends HTMLElement {
       title: config.title || "Pluggit Wohnraumlüftung",
       modbus_hub: config.modbus_hub || "pluggit",
       modbus_slave: config.modbus_slave !== undefined ? Number(config.modbus_slave) : 1,
+      reg_fan_speed: config.reg_fan_speed !== undefined ? Number(config.reg_fan_speed) : 324,
+      reg_set_mode: config.reg_set_mode !== undefined ? Number(config.reg_set_mode) : 168,
+      reg_filter_reset: config.reg_filter_reset !== undefined ? Number(config.reg_filter_reset) : 558,
+      use_bitmask_mode: config.use_bitmask_mode !== false,
+      auto_manual_on_speed: config.auto_manual_on_speed !== false,
       show_servo_flow: config.show_servo_flow === true,
       show_work_hours: config.show_work_hours !== false,
       entities: {
@@ -100,6 +125,18 @@ class PluggitKwlCard extends HTMLElement {
     return 7;
   }
 
+  _showToast(message, isError = false) {
+    if (!this._rendered) return;
+    const toast = this.shadowRoot.getElementById("kwl-toast");
+    if (!toast) return;
+    toast.textContent = message;
+    toast.className = isError ? "toast show error" : "toast show";
+    if (this._toastTimer) clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => {
+      toast.className = "toast";
+    }, 3500);
+  }
+
   _getVal(key, fallback = null) {
     if (!this._hass || !this._config.entities) return fallback;
     const entityId = this._config.entities[key];
@@ -112,31 +149,84 @@ class PluggitKwlCard extends HTMLElement {
     return isNaN(num) ? stateObj.state : num;
   }
 
-  _writeModbusRegister(address, value) {
-    if (!this._hass) return;
+  async _writeModbusRegister(address, value) {
+    if (!this._hass) return false;
     const hub = this._config.modbus_hub || "pluggit";
-    const slave = this._config.modbus_slave || 1;
-    this._hass.callService("modbus", "write_register", {
-      hub: hub,
-      slave: slave,
-      address: Number(address),
-      value: Number(value)
-    });
+    const slave = Number(this._config.modbus_slave || 1);
+
+    try {
+      await this._hass.callService("modbus", "write_register", {
+        hub: hub,
+        slave: slave,
+        address: Number(address),
+        value: Number(value)
+      });
+      return true;
+    } catch (err) {
+      console.error("Pluggit Modbus Write Error:", err);
+      this._showToast(`Modbus Fehler (Reg ${address}): ${err.message || err}`, true);
+      return false;
+    }
   }
 
-  _handleFanSpeedClick(level) {
-    // Register 324: Luefterstufe
-    this._writeModbusRegister(324, level);
+  _refreshEntities() {
+    if (!this._hass || !this._config.entities) return;
+    const toUpdate = [
+      this._config.entities.fan_speed,
+      this._config.entities.pluggit_mode,
+      this._config.entities.set_mode,
+      this._config.entities.fan_in,
+      this._config.entities.fan_out
+    ].filter(Boolean);
+
+    if (toUpdate.length > 0) {
+      setTimeout(() => {
+        this._hass.callService("homeassistant", "update_entity", {
+          entity_id: toUpdate
+        }).catch(() => {});
+      }, 600);
+    }
   }
 
-  _handleModeClick(modeCode) {
-    // Register 168: Pluggit Set Status Mode
-    this._writeModbusRegister(168, modeCode);
+  async _handleFanSpeedClick(level) {
+    const regSpeed = this._config.reg_fan_speed;
+    const regMode = this._config.reg_set_mode;
+
+    // Pluggit erlaubt Lüfterstufen-Änderung nur im Manuellen Modus (Bitmaske 4)!
+    if (this._config.auto_manual_on_speed) {
+      const manualVal = this._config.use_bitmask_mode ? 4 : 1;
+      await this._writeModbusRegister(regMode, manualVal);
+    }
+
+    const ok = await this._writeModbusRegister(regSpeed, level);
+    if (ok) {
+      this._showToast(`Lüfterstufe ${level} gesendet (Reg ${regSpeed})`);
+      this._refreshEntities();
+    }
   }
 
-  _handleFilterReset() {
-    if (confirm("Filter-Timer wirklich zurücksetzen? (Schreibt Wert 1 auf Modbus Register 558)")) {
-      this._writeModbusRegister(558, 1);
+  async _handleModeClick(uiModeCode) {
+    const regMode = this._config.reg_set_mode;
+    const writeValue = this._config.use_bitmask_mode
+      ? (WRITE_MODE_BITMASKS[uiModeCode] !== undefined ? WRITE_MODE_BITMASKS[uiModeCode] : uiModeCode)
+      : uiModeCode;
+
+    const ok = await this._writeModbusRegister(regMode, writeValue);
+    if (ok) {
+      const label = STATUS_MODES_MAP[uiModeCode] || `Code ${uiModeCode}`;
+      this._showToast(`Modus "${label}" gesendet (Reg ${regMode} = ${writeValue})`);
+      this._refreshEntities();
+    }
+  }
+
+  async _handleFilterReset() {
+    const regReset = this._config.reg_filter_reset;
+    if (confirm(`Filter-Timer wirklich zurücksetzen? (Schreibt Wert 1 auf Modbus Register ${regReset})`)) {
+      const ok = await this._writeModbusRegister(regReset, 1);
+      if (ok) {
+        this._showToast(`Filter-Reset ausgeführt (Reg ${regReset} = 1)`);
+        this._refreshEntities();
+      }
     }
   }
 
@@ -155,9 +245,6 @@ class PluggitKwlCard extends HTMLElement {
           --t2-color: #fb923c;
           --t3-color: #f87171;
           --t4-color: #818cf8;
-          --accent-ok: #10b981;
-          --accent-warn: #f59e0b;
-          --accent-err: #ef4444;
         }
 
         ha-card {
@@ -169,6 +256,38 @@ class PluggitKwlCard extends HTMLElement {
           font-family: var(--paper-font-body1_-_font-family, system-ui, -apple-system, sans-serif);
           box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
           overflow: hidden;
+          position: relative;
+        }
+
+        .toast {
+          position: absolute;
+          bottom: 14px;
+          left: 50%;
+          transform: translateX(-50%) translateY(20px);
+          background: rgba(15, 23, 42, 0.96);
+          color: #38bdf8;
+          border: 1px solid rgba(56, 189, 248, 0.4);
+          padding: 7px 14px;
+          border-radius: 10px;
+          font-size: 0.78rem;
+          font-weight: 600;
+          opacity: 0;
+          pointer-events: none;
+          transition: all 0.25s ease;
+          z-index: 20;
+          white-space: nowrap;
+          box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
+        }
+
+        .toast.show {
+          opacity: 1;
+          transform: translateX(-50%) translateY(0);
+        }
+
+        .toast.error {
+          color: #fca5a5;
+          border-color: rgba(239, 68, 68, 0.5);
+          background: rgba(69, 10, 10, 0.96);
         }
 
         .header {
@@ -178,12 +297,6 @@ class PluggitKwlCard extends HTMLElement {
           margin-bottom: 14px;
           gap: 10px;
           flex-wrap: wrap;
-        }
-
-        .title-group {
-          display: flex;
-          align-items: center;
-          gap: 10px;
         }
 
         .title {
@@ -237,7 +350,6 @@ class PluggitKwlCard extends HTMLElement {
           50% { opacity: 0.65; }
         }
 
-        /* Wärmetauscher SVG Bühne */
         .exchanger-box {
           background: radial-gradient(circle at 50% 50%, #1c2230 0%, #13161e 100%);
           border: 1px solid var(--border-subtle);
@@ -276,9 +388,7 @@ class PluggitKwlCard extends HTMLElement {
         }
 
         @keyframes dashMove {
-          to {
-            stroke-dashoffset: -44;
-          }
+          to { stroke-dashoffset: -44; }
         }
 
         .rotor-spin {
@@ -296,7 +406,6 @@ class PluggitKwlCard extends HTMLElement {
           to { transform: rotate(360deg); }
         }
 
-        /* Temperatur Grid */
         .temp-grid {
           display: grid;
           grid-template-columns: repeat(4, 1fr);
@@ -305,9 +414,7 @@ class PluggitKwlCard extends HTMLElement {
         }
 
         @media (max-width: 520px) {
-          .temp-grid {
-            grid-template-columns: repeat(2, 1fr);
-          }
+          .temp-grid { grid-template-columns: repeat(2, 1fr); }
         }
 
         .temp-card {
@@ -342,7 +449,6 @@ class PluggitKwlCard extends HTMLElement {
           display: inline-block;
         }
 
-        /* Lüfter &WRG Infoleiste */
         .metrics-row {
           display: grid;
           grid-template-columns: repeat(3, 1fr);
@@ -370,7 +476,6 @@ class PluggitKwlCard extends HTMLElement {
           font-variant-numeric: tabular-nums;
         }
 
-        /* Steuerungs-Sektionen */
         .control-section {
           background: var(--bg-panel);
           border: 1px solid var(--border-subtle);
@@ -413,6 +518,10 @@ class PluggitKwlCard extends HTMLElement {
           border-color: rgba(255, 255, 255, 0.2);
         }
 
+        .btn:active {
+          transform: scale(0.96);
+        }
+
         .btn.active {
           background: linear-gradient(135deg, #0284c7, #38bdf8);
           color: #08101c;
@@ -428,9 +537,7 @@ class PluggitKwlCard extends HTMLElement {
         }
 
         @media (max-width: 460px) {
-          .mode-buttons {
-            grid-template-columns: repeat(2, 1fr);
-          }
+          .mode-buttons { grid-template-columns: repeat(2, 1fr); }
         }
 
         .btn-mode.active {
@@ -440,7 +547,6 @@ class PluggitKwlCard extends HTMLElement {
           box-shadow: 0 0 12px rgba(251, 146, 60, 0.35);
         }
 
-        /* Filter & Footer */
         .filter-bar-wrap {
           width: 100%;
           height: 8px;
@@ -486,10 +592,10 @@ class PluggitKwlCard extends HTMLElement {
       </style>
 
       <ha-card>
+        <div class="toast" id="kwl-toast"></div>
+
         <div class="header">
-          <div class="title-group">
-            <span class="title" id="card-title">Pluggit Wohnraumlüftung</span>
-          </div>
+          <span class="title" id="card-title">Pluggit Wohnraumlüftung</span>
           <div class="badges">
             <span class="badge mode" id="badge-mode">Modus: —</span>
             <span class="badge" id="badge-servo" style="display:none;">Servo: —</span>
@@ -497,7 +603,6 @@ class PluggitKwlCard extends HTMLElement {
           </div>
         </div>
 
-        <!-- SVG Wärmetauscher & Luftströme -->
         <div class="exchanger-box" id="exchanger-box">
           <svg class="kwl-svg" viewBox="0 0 560 230" xmlns="http://www.w3.org/2000/svg">
             <defs>
@@ -518,18 +623,14 @@ class PluggitKwlCard extends HTMLElement {
               </radialGradient>
             </defs>
 
-            <!-- Wärmetauscher Hintergrund-Glow -->
             <circle cx="280" cy="115" r="95" fill="url(#core-glow)" />
 
-            <!-- Kanal-Pfad 1: Außenluft T1 (links oben) -> Wärmetauscher -> Zuluft T2 (rechts unten) -->
             <path id="path-supply" d="M 35 48 L 195 48 L 365 182 L 525 182" class="flow-line" stroke="url(#grad-fresh)" />
             <path d="M 35 48 L 195 48 L 365 182 L 525 182" class="flow-dash" stroke="url(#grad-fresh)" />
 
-            <!-- Kanal-Pfad 2: Abluft T3 (rechts oben) -> Wärmetauscher -> Fortluft T4 (links unten) -->
             <path id="path-extract" d="M 525 48 L 365 48 L 195 182 L 35 182" class="flow-line" stroke="url(#grad-exhaust)" />
             <path d="M 525 48 L 365 48 L 195 182 L 35 182" class="flow-dash" stroke="url(#grad-exhaust)" />
 
-            <!-- Animierte Luftpartikel Supply (T1 -> T2) -->
             <circle r="4" fill="#38bdf8" class="particle">
               <animateMotion dur="2.6s" repeatCount="indefinite" path="M 35 48 L 195 48 L 365 182 L 525 182" />
             </circle>
@@ -537,7 +638,6 @@ class PluggitKwlCard extends HTMLElement {
               <animateMotion dur="2.6s" begin="1.3s" repeatCount="indefinite" path="M 35 48 L 195 48 L 365 182 L 525 182" />
             </circle>
 
-            <!-- Animierte Luftpartikel Extract (T3 -> T4) -->
             <circle r="4" fill="#f87171" class="particle">
               <animateMotion dur="2.6s" repeatCount="indefinite" path="M 525 48 L 365 48 L 195 182 L 35 182" />
             </circle>
@@ -545,7 +645,6 @@ class PluggitKwlCard extends HTMLElement {
               <animateMotion dur="2.6s" begin="1.3s" repeatCount="indefinite" path="M 525 48 L 365 48 L 195 182 L 35 182" />
             </circle>
 
-            <!-- Kreuzgegenstrom-Wärmetauscher Kern (Mitte) -->
             <g transform="translate(280, 115)">
               <polygon points="0,-54 54,0 0,54 -54,0" fill="#181d27" stroke="#475569" stroke-width="2.5" />
               <line x1="-27" y1="-27" x2="27" y2="27" stroke="#38bdf8" stroke-width="1.5" stroke-opacity="0.55" />
@@ -558,7 +657,6 @@ class PluggitKwlCard extends HTMLElement {
               <text id="svg-wrg" x="0" y="4" text-anchor="middle" fill="#f8fafc" font-size="11" font-weight="700">--%</text>
             </g>
 
-            <!-- Rotor Lüfter 2 IN (Zuluft rechts unten) -->
             <g transform="translate(432, 182)">
               <circle r="19" fill="#131720" stroke="#fb923c" stroke-width="2" />
               <g id="rotor-in" class="rotor-spin">
@@ -571,7 +669,6 @@ class PluggitKwlCard extends HTMLElement {
               <text x="0" y="31" text-anchor="middle" fill="#cbd5e1" font-size="9.5" font-weight="600" id="svg-fan-in">IN: -- rpm</text>
             </g>
 
-            <!-- Rotor Lüfter 1 OUT (Fortluft links unten) -->
             <g transform="translate(128, 182)">
               <circle r="19" fill="#131720" stroke="#818cf8" stroke-width="2" />
               <g id="rotor-out" class="rotor-spin">
@@ -584,26 +681,21 @@ class PluggitKwlCard extends HTMLElement {
               <text x="0" y="31" text-anchor="middle" fill="#cbd5e1" font-size="9.5" font-weight="600" id="svg-fan-out">OUT: -- rpm</text>
             </g>
 
-            <!-- Temperatur Labels im SVG -->
-            <!-- T1 Außenluft (Oben Links) -->
             <g transform="translate(18, 14)">
               <rect width="108" height="26" rx="7" fill="#0f172a" stroke="#38bdf8" stroke-width="1.2" />
               <text id="svg-t1" x="54" y="17" text-anchor="middle" fill="#38bdf8" font-size="11.5" font-weight="700">T1: -- °C</text>
             </g>
 
-            <!-- T3 Abluft (Oben Rechts) -->
             <g transform="translate(434, 14)">
               <rect width="108" height="26" rx="7" fill="#1f1216" stroke="#f87171" stroke-width="1.2" />
               <text id="svg-t3" x="54" y="17" text-anchor="middle" fill="#f87171" font-size="11.5" font-weight="700">T3: -- °C</text>
             </g>
 
-            <!-- T4 Fortluft (Unten Links) -->
             <g transform="translate(18, 196)">
               <rect width="84" height="24" rx="7" fill="#151629" stroke="#818cf8" stroke-width="1.2" />
               <text id="svg-t4" x="42" y="16" text-anchor="middle" fill="#818cf8" font-size="11" font-weight="700">T4: -- °C</text>
             </g>
 
-            <!-- T2 Zuluft (Unten Rechts) -->
             <g transform="translate(458, 196)">
               <rect width="84" height="24" rx="7" fill="#21160d" stroke="#fb923c" stroke-width="1.2" />
               <text id="svg-t2" x="42" y="16" text-anchor="middle" fill="#fb923c" font-size="11" font-weight="700">T2: -- °C</text>
@@ -611,7 +703,6 @@ class PluggitKwlCard extends HTMLElement {
           </svg>
         </div>
 
-        <!-- 4 Temperaturfühler Karten -->
         <div class="temp-grid">
           <div class="temp-card">
             <div class="temp-label"><span>Außen (T1)</span><span class="dot" style="background:var(--t1-color)"></span></div>
@@ -631,7 +722,6 @@ class PluggitKwlCard extends HTMLElement {
           </div>
         </div>
 
-        <!-- Lüfterdrehzahlen & WRG -->
         <div class="metrics-row">
           <div class="metric-box">
             <div class="metric-title">Lüfter 2 (Zuluft IN)</div>
@@ -647,10 +737,9 @@ class PluggitKwlCard extends HTMLElement {
           </div>
         </div>
 
-        <!-- Steuerung: Lüfterstufe (Register 324) -->
         <div class="control-section">
           <div class="section-header">
-            <span>Lüfterstufe (Register 324)</span>
+            <span id="header-speed-reg">Lüfterstufe (Register 324)</span>
             <span id="label-speed">Stufe: —</span>
           </div>
           <div class="speed-buttons" id="speed-buttons">
@@ -662,10 +751,9 @@ class PluggitKwlCard extends HTMLElement {
           </div>
         </div>
 
-        <!-- Steuerung: Betriebsmodus (Register 168) -->
         <div class="control-section">
           <div class="section-header">
-            <span>Betriebsmodus (Register 168)</span>
+            <span id="header-mode-reg">Betriebsmodus (Register 168)</span>
             <span id="label-set-mode">Aktiv: —</span>
           </div>
           <div class="mode-buttons" id="mode-buttons">
@@ -676,7 +764,6 @@ class PluggitKwlCard extends HTMLElement {
           </div>
         </div>
 
-        <!-- Filterstatus & Betriebsstunden -->
         <div class="control-section" style="margin-bottom: 0;">
           <div class="section-header">
             <span>Filterstatus (<span id="val-filter-days">--</span> / <span id="val-filter-life">--</span> Tage)</span>
@@ -687,13 +774,12 @@ class PluggitKwlCard extends HTMLElement {
           </div>
           <div class="filter-footer">
             <span id="val-work-hours">Betriebszeit: -- h</span>
-            <button class="btn-reset" id="btn-filter-reset">Filter Reset (Reg 558)</button>
+            <button class="btn-reset" id="btn-filter-reset">Filter Reset</button>
           </div>
         </div>
       </ha-card>
     `;
 
-    // Event Listeners für Buttons
     this.shadowRoot.querySelectorAll("#speed-buttons .btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const level = Number(btn.getAttribute("data-speed"));
@@ -717,10 +803,11 @@ class PluggitKwlCard extends HTMLElement {
     if (!this._rendered || !this._hass) return;
     const sr = this.shadowRoot;
 
-    // Titel
     sr.getElementById("card-title").textContent = this._config.title;
+    sr.getElementById("header-speed-reg").textContent = `Lüfterstufe (Register ${this._config.reg_fan_speed})`;
+    sr.getElementById("header-mode-reg").textContent = `Betriebsmodus (Register ${this._config.reg_set_mode})`;
+    sr.getElementById("btn-filter-reset").textContent = `Filter Reset (Reg ${this._config.reg_filter_reset})`;
 
-    // Messwerte auslesen
     const t1 = this._getVal("temp_t1");
     const t2 = this._getVal("temp_t2");
     const t3 = this._getVal("temp_t3");
@@ -737,7 +824,6 @@ class PluggitKwlCard extends HTMLElement {
     const filterDirt = this._getVal("filter_dirt");
     const workHours = this._getVal("work_hours");
 
-    // Temperaturen setzen
     const fmtTemp = (v) => (typeof v === "number" ? `${v.toFixed(1)} °C` : "-- °C");
     sr.getElementById("val-t1").textContent = fmtTemp(t1);
     sr.getElementById("val-t2").textContent = fmtTemp(t2);
@@ -749,7 +835,6 @@ class PluggitKwlCard extends HTMLElement {
     sr.getElementById("svg-t3").textContent = typeof t3 === "number" ? `T3: ${t3.toFixed(1)}°C` : "T3: --°C";
     sr.getElementById("svg-t4").textContent = typeof t4 === "number" ? `T4: ${t4.toFixed(1)}°C` : "T4: --°C";
 
-    // WRG Berechnung: (T2 - T1) / (T3 - T1) * 100
     let wrgText = "-- %";
     if (typeof t1 === "number" && typeof t2 === "number" && typeof t3 === "number" && Math.abs(t3 - t1) > 1.5) {
       const eff = Math.max(0, Math.min(100, Math.round(((t2 - t1) / (t3 - t1)) * 100)));
@@ -758,7 +843,6 @@ class PluggitKwlCard extends HTMLElement {
     sr.getElementById("val-wrg").textContent = wrgText;
     sr.getElementById("svg-wrg").textContent = wrgText.replace(" ", "");
 
-    // Lüfterdrehzahlen & Animationen
     const fanInNum = typeof fanIn === "number" ? Math.round(fanIn) : null;
     const fanOutNum = typeof fanOut === "number" ? Math.round(fanOut) : null;
     sr.getElementById("val-fan-in").textContent = fanInNum !== null ? `${fanInNum} rpm` : "-- rpm";
@@ -787,13 +871,11 @@ class PluggitKwlCard extends HTMLElement {
       rotorOut.style.setProperty("--rotor-dur", `${rotorOutDur.toFixed(2)}s`);
     }
 
-    // Modus & Badges
     const modeCode = typeof pluggitMode === "number" ? pluggitMode : setMode;
-    const modeName = MODES_MAP[modeCode] || (modeCode !== null ? `Code ${modeCode}` : "—");
+    const modeName = STATUS_MODES_MAP[modeCode] || (modeCode !== null ? `Code ${modeCode}` : "—");
     sr.getElementById("badge-mode").textContent = `Modus: ${modeName}`;
     sr.getElementById("label-set-mode").textContent = `Aktiv: ${modeName}`;
 
-    // Optionaler Servo Flow Badge (kein erzwungener Bypass!)
     const servoBadge = sr.getElementById("badge-servo");
     if (this._config.show_servo_flow && servoFlow !== null) {
       servoBadge.style.display = "inline-flex";
@@ -802,7 +884,6 @@ class PluggitKwlCard extends HTMLElement {
       servoBadge.style.display = "none";
     }
 
-    // Alarm Badge
     const alarmBadge = sr.getElementById("badge-alarm");
     if (typeof alarm === "number" && alarm > 0) {
       alarmBadge.className = "badge alarm";
@@ -812,7 +893,6 @@ class PluggitKwlCard extends HTMLElement {
       alarmBadge.textContent = "Kein Alarm";
     }
 
-    // Aktive Buttons hervorheben
     sr.getElementById("label-speed").textContent = typeof speed === "number" ? `Stufe: ${speed}` : "Stufe: —";
     sr.querySelectorAll("#speed-buttons .btn").forEach((btn) => {
       btn.classList.toggle("active", Number(btn.getAttribute("data-speed")) === Number(speed));
@@ -823,7 +903,6 @@ class PluggitKwlCard extends HTMLElement {
       btn.classList.toggle("active", m === Number(modeCode));
     });
 
-    // Filter & Betriebszeit
     const remNum = typeof filterRem === "number" ? filterRem : 0;
     const lifeNum = typeof filterLife === "number" && filterLife > 0 ? filterLife : 180;
     const pct = Math.max(0, Math.min(100, Math.round((remNum / lifeNum) * 100)));
@@ -852,10 +931,6 @@ class PluggitKwlCard extends HTMLElement {
   }
 }
 
-/**
- * Visueller UI-Editor für Home Assistant (Lovelace Card Editor)
- * Ermöglicht die Anpassung aller 16 Messpunkte direkt über die HA-Oberfläche!
- */
 class PluggitKwlCardEditor extends HTMLElement {
   constructor() {
     super();
@@ -869,6 +944,11 @@ class PluggitKwlCardEditor extends HTMLElement {
       title: "Pluggit Wohnraumlüftung",
       modbus_hub: "pluggit",
       modbus_slave: 1,
+      reg_fan_speed: 324,
+      reg_set_mode: 168,
+      reg_filter_reset: 558,
+      use_bitmask_mode: true,
+      auto_manual_on_speed: true,
       show_servo_flow: false,
       show_work_hours: true,
       ...config,
@@ -918,7 +998,7 @@ class PluggitKwlCardEditor extends HTMLElement {
         .editor-wrap {
           display: flex;
           flex-direction: column;
-          gap: 12px;
+          gap: 11px;
           padding: 8px 0;
           font-family: system-ui, sans-serif;
         }
@@ -934,6 +1014,11 @@ class PluggitKwlCardEditor extends HTMLElement {
           flex-direction: column;
           gap: 4px;
         }
+        .row-grid {
+          display: grid;
+          grid-template-columns: repeat(3, 1fr);
+          gap: 8px;
+        }
         .row-inline {
           display: flex;
           align-items: center;
@@ -941,7 +1026,7 @@ class PluggitKwlCardEditor extends HTMLElement {
           gap: 10px;
         }
         label {
-          font-size: 0.8rem;
+          font-size: 0.78rem;
           color: var(--secondary-text-color, #aaa);
         }
         input[type="text"], input[type="number"] {
@@ -950,7 +1035,9 @@ class PluggitKwlCardEditor extends HTMLElement {
           border: 1px solid var(--divider-color, #444);
           background: var(--card-background-color, #1c1f26);
           color: var(--primary-text-color, #fff);
-          font-size: 0.85rem;
+          font-size: 0.84rem;
+          width: 100%;
+          box-sizing: border-box;
         }
       </style>
       <div class="editor-wrap">
@@ -966,6 +1053,30 @@ class PluggitKwlCardEditor extends HTMLElement {
         <div class="row">
           <label>Modbus Slave ID</label>
           <input type="number" id="cfg-slave" value="${this._config.modbus_slave || 1}" />
+        </div>
+
+        <div class="group-title">Schreib-Register & Protokoll (Pluggit Spezifikation)</div>
+        <div class="row-grid">
+          <div class="row">
+            <label>Reg. Lüfterstufe</label>
+            <input type="number" id="cfg-reg-speed" value="${this._config.reg_fan_speed}" />
+          </div>
+          <div class="row">
+            <label>Reg. Modus</label>
+            <input type="number" id="cfg-reg-mode" value="${this._config.reg_set_mode}" />
+          </div>
+          <div class="row">
+            <label>Reg. Filter Reset</label>
+            <input type="number" id="cfg-reg-reset" value="${this._config.reg_filter_reset}" />
+          </div>
+        </div>
+        <div class="row-inline">
+          <label>Pluggit Bitmasken für Modus nutzen (4=Manuell, 2=Bedarf, 8=Woche, 128=Abw.)</label>
+          <input type="checkbox" id="cfg-bitmask" ${this._config.use_bitmask_mode !== false ? "checked" : ""} />
+        </div>
+        <div class="row-inline">
+          <label>Vor Lüfterstufe automatisch in Manuellen Modus (4) wechseln</label>
+          <input type="checkbox" id="cfg-automan" ${this._config.auto_manual_on_speed !== false ? "checked" : ""} />
         </div>
         <div class="row-inline">
           <label>Servo Flow im Header anzeigen (Reg 424)</label>
@@ -990,26 +1101,29 @@ class PluggitKwlCardEditor extends HTMLElement {
       </div>
     `;
 
-    this.shadowRoot.getElementById("cfg-title").addEventListener("input", (e) => {
-      this._config = { ...this._config, title: e.target.value };
-      this._fireConfigChanged();
-    });
-    this.shadowRoot.getElementById("cfg-hub").addEventListener("input", (e) => {
-      this._config = { ...this._config, modbus_hub: e.target.value };
-      this._fireConfigChanged();
-    });
-    this.shadowRoot.getElementById("cfg-slave").addEventListener("input", (e) => {
-      this._config = { ...this._config, modbus_slave: Number(e.target.value) };
-      this._fireConfigChanged();
-    });
-    this.shadowRoot.getElementById("cfg-servo").addEventListener("change", (e) => {
-      this._config = { ...this._config, show_servo_flow: e.target.checked };
-      this._fireConfigChanged();
-    });
-    this.shadowRoot.getElementById("cfg-hours").addEventListener("change", (e) => {
-      this._config = { ...this._config, show_work_hours: e.target.checked };
-      this._fireConfigChanged();
-    });
+    const bindVal = (id, key, isNum = false) => {
+      this.shadowRoot.getElementById(id).addEventListener("input", (e) => {
+        this._config = { ...this._config, [key]: isNum ? Number(e.target.value) : e.target.value };
+        this._fireConfigChanged();
+      });
+    };
+    const bindChk = (id, key) => {
+      this.shadowRoot.getElementById(id).addEventListener("change", (e) => {
+        this._config = { ...this._config, [key]: e.target.checked };
+        this._fireConfigChanged();
+      });
+    };
+
+    bindVal("cfg-title", "title");
+    bindVal("cfg-hub", "modbus_hub");
+    bindVal("cfg-slave", "modbus_slave", true);
+    bindVal("cfg-reg-speed", "reg_fan_speed", true);
+    bindVal("cfg-reg-mode", "reg_set_mode", true);
+    bindVal("cfg-reg-reset", "reg_filter_reset", true);
+    bindChk("cfg-bitmask", "use_bitmask_mode");
+    bindChk("cfg-automan", "auto_manual_on_speed");
+    bindChk("cfg-servo", "show_servo_flow");
+    bindChk("cfg-hours", "show_work_hours");
 
     this.shadowRoot.querySelectorAll("input[data-entity-key]").forEach((inp) => {
       inp.addEventListener("input", (e) => {
@@ -1034,6 +1148,6 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: "pluggit-kwl-card",
   name: "Pluggit KWL Card",
-  description: "Animiertes Dashboard-Widget für Pluggit Wohnraumlüftungsgeräte (Modbus TCP) mit visueller Konfiguration.",
+  description: "Animiertes Dashboard-Widget für Pluggit Wohnraumlüftungsgeräte (Modbus TCP) mit Bitmasken-Steuerung.",
   preview: true
 });
