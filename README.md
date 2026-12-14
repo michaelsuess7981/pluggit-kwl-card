@@ -6,6 +6,8 @@
 
 Eine maßgeschneiderte, animierte **Lovelace Custom Card** für **Pluggit Wohnraumlüftungsgeräte (KWL)** in Home Assistant über **Modbus TCP**. Die Karte visualisiert alle Luftströme, Temperaturen, Ventilator-Drehzahlen und den Filterstatus in Echtzeit und ermöglicht eine direkte, zuverlässige Steuerung der Lüfterstufen und Betriebsarten.
 
+![Pluggit KWL Card Vorschau](assets/pluggit-kwl-preview.svg)
+
 ---
 
 ## Inhaltsverzeichnis

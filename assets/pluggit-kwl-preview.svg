@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 340" width="800" height="340">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#111318" />
+    </linearGradient>
+    <linearGradient id="freshGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#fb923c" />
+    </linearGradient>
+    <linearGradient id="exhaustGrad" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f87171" />
+      <stop offset="100%" stop-color="#818cf8" />
+    </linearGradient>
+  </defs>
+
+  <rect width="800" height="340" rx="20" fill="url(#bgGrad)" stroke="#1e293b" stroke-width="2" />
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#f8fafc" font-family="system-ui, -apple-system, sans-serif" font-size="20" font-weight="700">
+    Pluggit Wohnraumlüftung (KWL) — Home Assistant Lovelace Card
+  </text>
+  <rect x="615" y="23" width="153" height="26" rx="13" fill="#064e3b" stroke="#10b981" stroke-width="1" />
+  <text x="691" y="40" text-anchor="middle" fill="#6ee7b7" font-family="system-ui, sans-serif" font-size="12" font-weight="700">
+    Modbus TCP · Unit 255
+  </text>
+
+  <!-- Flussdiagramm Box -->
+  <rect x="32" y="62" width="736" height="175" rx="14" fill="#161b26" stroke="#283144" stroke-width="1.5" />
+
+  <!-- Kanäle -->
+  <path d="M 90 105 L 285 105 L 515 195 L 710 195" fill="none" stroke="url(#freshGrad)" stroke-width="6" stroke-linecap="round" opacity="0.85" />
+  <path d="M 710 105 L 515 105 L 285 195 L 90 195" fill="none" stroke="url(#exhaustGrad)" stroke-width="6" stroke-linecap="round" opacity="0.85" />
+
+  <!-- Wärmetauscher Mitte -->
+  <polygon points="400,95 455,150 400,205 345,150" fill="#1e2536" stroke="#64748b" stroke-width="2.5" />
+  <text x="400" y="146" text-anchor="middle" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="10" font-weight="600">WRG</text>
+  <text x="400" y="162" text-anchor="middle" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="13" font-weight="700">86%</text>
+
+  <!-- Temperatur-Badges -->
+  <rect x="46" y="74" width="120" height="24" rx="6" fill="#0c2438" stroke="#38bdf8" stroke-width="1.2" />
+  <text x="106" y="90" text-anchor="middle" fill="#38bdf8" font-family="system-ui, sans-serif" font-size="11" font-weight="700">T1 Außen: 4.5 °C</text>
+
+  <rect x="634" y="74" width="120" height="24" rx="6" fill="#33141a" stroke="#f87171" stroke-width="1.2" />
+  <text x="694" y="90" text-anchor="middle" fill="#f87171" font-family="system-ui, sans-serif" font-size="11" font-weight="700">T3 Abluft: 21.8 °C</text>
+
+  <rect x="46" y="203" width="125" height="24" rx="6" fill="#191c38" stroke="#818cf8" stroke-width="1.2" />
+  <text x="108" y="219" text-anchor="middle" fill="#818cf8" font-family="system-ui, sans-serif" font-size="11" font-weight="700">T4 Fortluft: 7.0 °C</text>
+
+  <rect x="629" y="203" width="125" height="24" rx="6" fill="#331e0c" stroke="#fb923c" stroke-width="1.2" />
+  <text x="691" y="219" text-anchor="middle" fill="#fb923c" font-family="system-ui, sans-serif" font-size="11" font-weight="700">T2 Zuluft: 19.4 °C</text>
+
+  <!-- Steuerungs-Leiste unten -->
+  <rect x="32" y="252" width="356" height="58" rx="12" fill="#191d26" stroke="#283144" />
+  <text x="48" y="272" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11" font-weight="600">LÜFTERSTUFE (REG 324)</text>
+  <rect x="48" y="280" width="52" height="22" rx="6" fill="#11151d" stroke="#334155" />
+  <text x="74" y="295" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11" font-weight="600">Aus</text>
+  <rect x="106" y="280" width="52" height="22" rx="6" fill="#11151d" stroke="#334155" />
+  <text x="132" y="295" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11" font-weight="600">1</text>
+  <rect x="164" y="280" width="52" height="22" rx="6" fill="#0284c7" stroke="#7dd3fc" />
+  <text x="190" y="295" text-anchor="middle" fill="#08101c" font-family="system-ui, sans-serif" font-size="11" font-weight="700">2</text>
+  <rect x="222" y="280" width="52" height="22" rx="6" fill="#11151d" stroke="#334155" />
+  <text x="248" y="295" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11" font-weight="600">3</text>
+  <rect x="280" y="280" width="52" height="22" rx="6" fill="#11151d" stroke="#334155" />
+  <text x="306" y="295" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11" font-weight="600">4</text>
+
+  <rect x="412" y="252" width="356" height="58" rx="12" fill="#191d26" stroke="#283144" />
+  <text x="428" y="272" fill="#94a3b8" font-family="system-ui, sans-serif" font-size="11" font-weight="600">BETRIEBSMODUS (REG 168)</text>
+  <rect x="428" y="280" width="76" height="22" rx="6" fill="#ea580c" stroke="#fdba74" />
+  <text x="466" y="295" text-anchor="middle" fill="#130902" font-family="system-ui, sans-serif" font-size="11" font-weight="700">Manuell</text>
+  <rect x="510" y="280" width="76" height="22" rx="6" fill="#11151d" stroke="#334155" />
+  <text x="548" y="295" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11" font-weight="600">Bedarf</text>
+  <rect x="592" y="280" width="76" height="22" rx="6" fill="#11151d" stroke="#334155" />
+  <text x="630" y="295" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11" font-weight="600">Woche</text>
+  <rect x="674" y="280" width="78" height="22" rx="6" fill="#11151d" stroke="#334155" />
+  <text x="713" y="295" text-anchor="middle" fill="#cbd5e1" font-family="system-ui, sans-serif" font-size="11" font-weight="600">Abwesend</text>
+</svg>
