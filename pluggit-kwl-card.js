@@ -1,11 +1,10 @@
 /**
  * Pluggit KWL Card for Home Assistant (HACS / Lovelace Custom Card)
- * v1.1.0 - Behebt Modbus-Steuerung (Pluggit Bitmasken für Register 168,
- * automatischer Wechsel in manuellen Modus vor Lüfterstufen-Änderung in Reg 324,
- * Fehler-Toast & sofortiges Entity-Refresh).
+ * v1.2.0 - Nutzt Pluggit 32-Bit Register-Arrays [wert, 0] (Function Code 0x10)
+ * sowie Write Slave/Unit 255 (mit automatischem Fallback zwischen slave & unit).
  */
 
-const CARD_VERSION = "1.1.0";
+const CARD_VERSION = "1.2.0";
 
 console.info(
   `%c PLUGGIT-KWL-CARD %c v${CARD_VERSION} `,
@@ -32,7 +31,6 @@ const DEFAULT_ENTITIES = {
   work_hours: "sensor.arbeitzzeit"
 };
 
-// Anzeige-Mapping für Register 472 (Pluggit Mode Status)
 const STATUS_MODES_MAP = {
   0: "Standby",
   1: "Manuell",
@@ -45,16 +43,13 @@ const STATUS_MODES_MAP = {
   8: "Nachtkühlung"
 };
 
-// Schreib-Bitmasken für Register 168 (40169 - Set Status Mode) laut Pluggit Modbus Spec
-// 0x0002 (2) = Demand, 0x0004 (4) = Manual, 0x0008 (8) = WeekProgram,
-// 0x0040 (64) = Fireplace, 0x0080 (128) = Away, 0x0800 (2048) = Summer
 const WRITE_MODE_BITMASKS = {
-  1: 4,     // Manuell -> Bit 2 (Wert 4)
-  2: 2,     // Bedarf -> Bit 1 (Wert 2)
-  3: 8,     // Wochenprogramm -> Bit 3 (Wert 8)
-  5: 128,   // Abwesend -> Bit 7 (Wert 128)
-  6: 2048,  // Sommer -> Bit 11 (Wert 2048)
-  7: 64     // Kamin -> Bit 6 (Wert 64)
+  1: 4,     // Manuell -> Bit 2 (Wert 4 -> [4, 0])
+  2: 2,     // Bedarf -> Bit 1 (Wert 2 -> [2, 0])
+  3: 8,     // Wochenprogramm -> Bit 3 (Wert 8 -> [8, 0])
+  5: 128,   // Abwesend -> Bit 7 (Wert 128 -> [128, 0])
+  6: 2048,  // Sommer -> Bit 11 (Wert 2048 -> [2048, 0])
+  7: 64     // Kamin -> Bit 6 (Wert 64 -> [64, 0])
 };
 
 class PluggitKwlCard extends HTMLElement {
@@ -75,7 +70,8 @@ class PluggitKwlCard extends HTMLElement {
     return {
       title: "Pluggit Wohnraumlüftung",
       modbus_hub: "pluggit",
-      modbus_slave: 1,
+      modbus_slave: 255,
+      use_32bit_array: true,
       reg_fan_speed: 324,
       reg_set_mode: 168,
       reg_filter_reset: 558,
@@ -94,7 +90,8 @@ class PluggitKwlCard extends HTMLElement {
     this._config = {
       title: config.title || "Pluggit Wohnraumlüftung",
       modbus_hub: config.modbus_hub || "pluggit",
-      modbus_slave: config.modbus_slave !== undefined ? Number(config.modbus_slave) : 1,
+      modbus_slave: config.modbus_slave !== undefined ? Number(config.modbus_slave) : 255,
+      use_32bit_array: config.use_32bit_array !== false,
       reg_fan_speed: config.reg_fan_speed !== undefined ? Number(config.reg_fan_speed) : 324,
       reg_set_mode: config.reg_set_mode !== undefined ? Number(config.reg_set_mode) : 168,
       reg_filter_reset: config.reg_filter_reset !== undefined ? Number(config.reg_filter_reset) : 558,
@@ -134,7 +131,7 @@ class PluggitKwlCard extends HTMLElement {
     if (this._toastTimer) clearTimeout(this._toastTimer);
     this._toastTimer = setTimeout(() => {
       toast.className = "toast";
-    }, 3500);
+    }, 4000);
   }
 
   _getVal(key, fallback = null) {
@@ -149,22 +146,40 @@ class PluggitKwlCard extends HTMLElement {
     return isNaN(num) ? stateObj.state : num;
   }
 
-  async _writeModbusRegister(address, value) {
+  async _writeModbusRegister(address, rawValue) {
     if (!this._hass) return false;
     const hub = this._config.modbus_hub || "pluggit";
-    const slave = Number(this._config.modbus_slave || 1);
+    const unitId = Number(this._config.modbus_slave !== undefined ? this._config.modbus_slave : 255);
+    const numVal = Number(rawValue);
+    const payloadValue = this._config.use_32bit_array ? [numVal, 0] : numVal;
 
     try {
       await this._hass.callService("modbus", "write_register", {
         hub: hub,
-        slave: slave,
+        slave: unitId,
         address: Number(address),
-        value: Number(value)
+        value: payloadValue
       });
       return true;
     } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      if (msg.includes("slave") || msg.includes("unit") || msg.includes("extra keys")) {
+        try {
+          await this._hass.callService("modbus", "write_register", {
+            hub: hub,
+            unit: unitId,
+            address: Number(address),
+            value: payloadValue
+          });
+          return true;
+        } catch (err2) {
+          console.error("Pluggit Modbus Write Error (unit fallback):", err2);
+          this._showToast(`Modbus Fehler (Reg ${address}): ${err2.message || err2}`, true);
+          return false;
+        }
+      }
       console.error("Pluggit Modbus Write Error:", err);
-      this._showToast(`Modbus Fehler (Reg ${address}): ${err.message || err}`, true);
+      this._showToast(`Modbus Fehler (Reg ${address}): ${msg}`, true);
       return false;
     }
   }
@@ -184,7 +199,7 @@ class PluggitKwlCard extends HTMLElement {
         this._hass.callService("homeassistant", "update_entity", {
           entity_id: toUpdate
         }).catch(() => {});
-      }, 600);
+      }, 700);
     }
   }
 
@@ -192,7 +207,6 @@ class PluggitKwlCard extends HTMLElement {
     const regSpeed = this._config.reg_fan_speed;
     const regMode = this._config.reg_set_mode;
 
-    // Pluggit erlaubt Lüfterstufen-Änderung nur im Manuellen Modus (Bitmaske 4)!
     if (this._config.auto_manual_on_speed) {
       const manualVal = this._config.use_bitmask_mode ? 4 : 1;
       await this._writeModbusRegister(regMode, manualVal);
@@ -200,7 +214,8 @@ class PluggitKwlCard extends HTMLElement {
 
     const ok = await this._writeModbusRegister(regSpeed, level);
     if (ok) {
-      this._showToast(`Lüfterstufe ${level} gesendet (Reg ${regSpeed})`);
+      const dispVal = this._config.use_32bit_array ? `[${level}, 0]` : level;
+      this._showToast(`Lüfterstufe ${level} gesendet (Reg ${regSpeed}: ${dispVal})`);
       this._refreshEntities();
     }
   }
@@ -214,17 +229,18 @@ class PluggitKwlCard extends HTMLElement {
     const ok = await this._writeModbusRegister(regMode, writeValue);
     if (ok) {
       const label = STATUS_MODES_MAP[uiModeCode] || `Code ${uiModeCode}`;
-      this._showToast(`Modus "${label}" gesendet (Reg ${regMode} = ${writeValue})`);
+      const dispVal = this._config.use_32bit_array ? `[${writeValue}, 0]` : writeValue;
+      this._showToast(`Modus "${label}" gesendet (Reg ${regMode}: ${dispVal})`);
       this._refreshEntities();
     }
   }
 
   async _handleFilterReset() {
     const regReset = this._config.reg_filter_reset;
-    if (confirm(`Filter-Timer wirklich zurücksetzen? (Schreibt Wert 1 auf Modbus Register ${regReset})`)) {
+    if (confirm(`Filter-Timer wirklich zurücksetzen? (Schreibt [1, 0] auf Modbus Register ${regReset})`)) {
       const ok = await this._writeModbusRegister(regReset, 1);
       if (ok) {
-        this._showToast(`Filter-Reset ausgeführt (Reg ${regReset} = 1)`);
+        this._showToast(`Filter-Reset ausgeführt (Reg ${regReset}: [1, 0])`);
         this._refreshEntities();
       }
     }
@@ -943,7 +959,8 @@ class PluggitKwlCardEditor extends HTMLElement {
     this._config = {
       title: "Pluggit Wohnraumlüftung",
       modbus_hub: "pluggit",
-      modbus_slave: 1,
+      modbus_slave: 255,
+      use_32bit_array: true,
       reg_fan_speed: 324,
       reg_set_mode: 168,
       reg_filter_reset: 558,
@@ -1051,11 +1068,11 @@ class PluggitKwlCardEditor extends HTMLElement {
           <input type="text" id="cfg-hub" value="${this._config.modbus_hub || "pluggit"}" />
         </div>
         <div class="row">
-          <label>Modbus Slave ID</label>
-          <input type="number" id="cfg-slave" value="${this._config.modbus_slave || 1}" />
+          <label>Modbus Write Unit / Slave ID (Standard bei Pluggit: 255)</label>
+          <input type="number" id="cfg-slave" value="${this._config.modbus_slave !== undefined ? this._config.modbus_slave : 255}" />
         </div>
 
-        <div class="group-title">Schreib-Register & Protokoll (Pluggit Spezifikation)</div>
+        <div class="group-title">Schreib-Register & Protokoll (Pluggit 32-Bit)</div>
         <div class="row-grid">
           <div class="row">
             <label>Reg. Lüfterstufe</label>
@@ -1071,11 +1088,15 @@ class PluggitKwlCardEditor extends HTMLElement {
           </div>
         </div>
         <div class="row-inline">
-          <label>Pluggit Bitmasken für Modus nutzen (4=Manuell, 2=Bedarf, 8=Woche, 128=Abw.)</label>
+          <label>Als 32-Bit Array [wert, 0] senden (Function Code 0x10)</label>
+          <input type="checkbox" id="cfg-32bit" ${this._config.use_32bit_array !== false ? "checked" : ""} />
+        </div>
+        <div class="row-inline">
+          <label>Pluggit Bitmasken für Modus nutzen ([4,0]=Manuell, [2,0]=Bedarf, [8,0]=Woche, [128,0]=Abw.)</label>
           <input type="checkbox" id="cfg-bitmask" ${this._config.use_bitmask_mode !== false ? "checked" : ""} />
         </div>
         <div class="row-inline">
-          <label>Vor Lüfterstufe automatisch in Manuellen Modus (4) wechseln</label>
+          <label>Vor Lüfterstufe automatisch in Manuellen Modus ([4, 0]) wechseln</label>
           <input type="checkbox" id="cfg-automan" ${this._config.auto_manual_on_speed !== false ? "checked" : ""} />
         </div>
         <div class="row-inline">
@@ -1120,6 +1141,7 @@ class PluggitKwlCardEditor extends HTMLElement {
     bindVal("cfg-reg-speed", "reg_fan_speed", true);
     bindVal("cfg-reg-mode", "reg_set_mode", true);
     bindVal("cfg-reg-reset", "reg_filter_reset", true);
+    bindChk("cfg-32bit", "use_32bit_array");
     bindChk("cfg-bitmask", "use_bitmask_mode");
     bindChk("cfg-automan", "auto_manual_on_speed");
     bindChk("cfg-servo", "show_servo_flow");
@@ -1148,6 +1170,6 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: "pluggit-kwl-card",
   name: "Pluggit KWL Card",
-  description: "Animiertes Dashboard-Widget für Pluggit Wohnraumlüftungsgeräte (Modbus TCP) mit Bitmasken-Steuerung.",
+  description: "Animiertes Dashboard-Widget für Pluggit Wohnraumlüftungsgeräte (Modbus TCP, Unit 255 & 32-Bit Arrays).",
   preview: true
 });
