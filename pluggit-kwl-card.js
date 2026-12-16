@@ -4,7 +4,7 @@
  * sowie Write Slave/Unit 255 (mit automatischem Fallback zwischen slave & unit).
  */
 
-const CARD_VERSION = "1.2.0";
+const CARD_VERSION = "1.3.0";
 
 console.info(
   `%c PLUGGIT-KWL-CARD %c v${CARD_VERSION} `,
@@ -41,6 +41,26 @@ const STATUS_MODES_MAP = {
   6: "Sommer",
   7: "Kamin",
   8: "Nachtkühlung"
+};
+
+// Vollständiges Alarm-Mapping (Code 0-15) aus Pluggit Modbus Doku Kapitel 4.9 (40517 / Reg 516)
+const ALARM_CODES_MAP = {
+  0: "Kein Alarm",
+  1: "Abluftventilator-Alarm",
+  2: "Zuluftventilator-Alarm",
+  3: "Bypass-Alarm",
+  4: "Temperaturfühler-Alarm T1",
+  5: "Temperaturfühler-Alarm T2",
+  6: "Temperaturfühler-Alarm T3",
+  7: "Temperaturfühler-Alarm T4",
+  8: "Temperaturfühler-Alarm T5",
+  9: "Feuchtesensor-Alarm (RH)",
+  10: "Alarm Outdoor 13",
+  11: "Alarm Supply 5",
+  12: "Feueralarm",
+  13: "Kommunikationsalarm",
+  14: "Feuerthermostat-Alarm",
+  15: "Hochwasser- / Kondensatstand-Alarm"
 };
 
 const WRITE_MODE_BITMASKS = {
@@ -901,12 +921,14 @@ class PluggitKwlCard extends HTMLElement {
     }
 
     const alarmBadge = sr.getElementById("badge-alarm");
-    if (typeof alarm === "number" && alarm > 0) {
+    const alarmNum = typeof alarm === "number" ? Math.round(alarm) : 0;
+    if (alarmNum > 0) {
+      const alarmText = ALARM_CODES_MAP[alarmNum] || `Unbekannter Alarm`;
       alarmBadge.className = "badge alarm";
-      alarmBadge.textContent = `Alarm #${alarm}`;
+      alarmBadge.textContent = `Alarm #${alarmNum}: ${alarmText}`;
     } else {
       alarmBadge.className = "badge ok";
-      alarmBadge.textContent = "Kein Alarm";
+      alarmBadge.textContent = ALARM_CODES_MAP[0];
     }
 
     sr.getElementById("label-speed").textContent = typeof speed === "number" ? `Stufe: ${speed}` : "Stufe: —";

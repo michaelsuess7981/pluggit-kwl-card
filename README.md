@@ -233,6 +233,29 @@ Pluggit-Steuerungen (z. B. Avent P190 / P310 / P460) weisen beim Schreiben per M
 
 ---
 
+---
+
+## Alarm-Codes (`Register 516` / `40517`)
+
+| Code | Klartext in der Karte | Englische Bezeichnung (Pluggit Doku) |
+| :--- | :--- | :--- |
+| `0` | Kein Alarm | None |
+| `1` | Abluftventilator-Alarm | Exhaust FAN Alarm |
+| `2` | Zuluftventilator-Alarm | Supply FAN Alarm |
+| `3` | Bypass-Alarm | Bypass Alarm |
+| `4` | Temperaturfühler-Alarm T1 | T1 Alarm |
+| `5` | Temperaturfühler-Alarm T2 | T2 Alarm |
+| `6` | Temperaturfühler-Alarm T3 | T3 Alarm |
+| `7` | Temperaturfühler-Alarm T4 | T4 Alarm |
+| `8` | Temperaturfühler-Alarm T5 | T5 Alarm |
+| `9` | Feuchtesensor-Alarm (RH) | RH Alarm |
+| `10` | Alarm Outdoor 13 | Outdoor13 Alarm |
+| `11` | Alarm Supply 5 | Supply5 Alarm |
+| `12` | Feueralarm | Fire Alarm |
+| `13` | Kommunikationsalarm | Communication Alarm |
+| `14` | Feuerthermostat-Alarm | Fire Termostat Alarm |
+| `15` | Hochwasser- / Kondensatstand-Alarm | High waterlevel Alarm |
+
 ## Fehlerbehebung (Troubleshooting)
 
 - **Befehle zeigen keine Wirkung:**
