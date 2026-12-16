@@ -4,7 +4,7 @@
  * sowie Write Slave/Unit 255 (mit automatischem Fallback zwischen slave & unit).
  */
 
-const CARD_VERSION = "1.3.0";
+const CARD_VERSION = "1.4.0";
 
 console.info(
   `%c PLUGGIT-KWL-CARD %c v${CARD_VERSION} `,
@@ -95,6 +95,7 @@ class PluggitKwlCard extends HTMLElement {
       reg_fan_speed: 324,
       reg_set_mode: 168,
       reg_filter_reset: 558,
+      reg_alarm_clear: 515,
       use_bitmask_mode: true,
       auto_manual_on_speed: true,
       show_servo_flow: false,
@@ -115,6 +116,7 @@ class PluggitKwlCard extends HTMLElement {
       reg_fan_speed: config.reg_fan_speed !== undefined ? Number(config.reg_fan_speed) : 324,
       reg_set_mode: config.reg_set_mode !== undefined ? Number(config.reg_set_mode) : 168,
       reg_filter_reset: config.reg_filter_reset !== undefined ? Number(config.reg_filter_reset) : 558,
+      reg_alarm_clear: config.reg_alarm_clear !== undefined ? Number(config.reg_alarm_clear) : 515,
       use_bitmask_mode: config.use_bitmask_mode !== false,
       auto_manual_on_speed: config.auto_manual_on_speed !== false,
       show_servo_flow: config.show_servo_flow === true,
@@ -252,6 +254,28 @@ class PluggitKwlCard extends HTMLElement {
       const dispVal = this._config.use_32bit_array ? `[${writeValue}, 0]` : writeValue;
       this._showToast(`Modus "${label}" gesendet (Reg ${regMode}: ${dispVal})`);
       this._refreshEntities();
+    }
+  }
+
+  async _handleAlarmClear() {
+    const regClear = this._config.reg_alarm_clear !== undefined ? this._config.reg_alarm_clear : 515;
+    const alarmVal = this._getVal("alarm");
+    const alarmNum = typeof alarmVal === "number" ? Math.round(alarmVal) : 0;
+
+    if (alarmNum <= 0) {
+      this._showToast("Kein aktiver Alarm zum Quittieren vorhanden");
+      return;
+    }
+
+    const alarmText = ALARM_CODES_MAP[alarmNum] || `Alarm #${alarmNum}`;
+    const payloadDisp = this._config.use_32bit_array ? `[${alarmNum}, 0]` : alarmNum;
+
+    if (confirm(`Alarm #${alarmNum} (${alarmText}) wirklich quittieren? (Schreibt ${payloadDisp} auf Modbus Register ${regClear})`)) {
+      const ok = await this._writeModbusRegister(regClear, alarmNum);
+      if (ok) {
+        this._showToast(`Alarm #${alarmNum} quittiert (Reg ${regClear}: ${payloadDisp})`);
+        this._refreshEntities();
+      }
     }
   }
 
@@ -610,6 +634,30 @@ class PluggitKwlCard extends HTMLElement {
           flex-wrap: wrap;
         }
 
+        .btn-alarm-clear {
+          background: rgba(239, 68, 68, 0.22);
+          color: #fecaca;
+          border: 1px solid rgba(248, 113, 113, 0.55);
+          border-radius: 999px;
+          padding: 3px 10px;
+          font-size: 0.72rem;
+          font-weight: 700;
+          cursor: pointer;
+          transition: all 0.15s ease;
+          display: none;
+          align-items: center;
+          gap: 4px;
+        }
+
+        .btn-alarm-clear:hover {
+          background: rgba(239, 68, 68, 0.38);
+          color: #ffffff;
+        }
+
+        .btn-alarm-clear.visible {
+          display: inline-flex;
+        }
+
         .btn-reset {
           background: rgba(239, 68, 68, 0.14);
           color: #fca5a5;
@@ -636,6 +684,7 @@ class PluggitKwlCard extends HTMLElement {
             <span class="badge mode" id="badge-mode">Modus: —</span>
             <span class="badge" id="badge-servo" style="display:none;">Servo: —</span>
             <span class="badge ok" id="badge-alarm">OK</span>
+            <button class="btn-alarm-clear" id="btn-alarm-clear" title="Aktiven Alarm quittieren (Register 515 / 40515)">Quittieren</button>
           </div>
         </div>
 
@@ -830,6 +879,10 @@ class PluggitKwlCard extends HTMLElement {
       });
     });
 
+    this.shadowRoot.getElementById("btn-alarm-clear").addEventListener("click", () => {
+      this._handleAlarmClear();
+    });
+
     this.shadowRoot.getElementById("btn-filter-reset").addEventListener("click", () => {
       this._handleFilterReset();
     });
@@ -921,14 +974,18 @@ class PluggitKwlCard extends HTMLElement {
     }
 
     const alarmBadge = sr.getElementById("badge-alarm");
+    const clearBtn = sr.getElementById("btn-alarm-clear");
     const alarmNum = typeof alarm === "number" ? Math.round(alarm) : 0;
     if (alarmNum > 0) {
       const alarmText = ALARM_CODES_MAP[alarmNum] || `Unbekannter Alarm`;
       alarmBadge.className = "badge alarm";
       alarmBadge.textContent = `Alarm #${alarmNum}: ${alarmText}`;
+      clearBtn.classList.add("visible");
+      clearBtn.title = `Alarm #${alarmNum} quittieren (Register ${this._config.reg_alarm_clear})`;
     } else {
       alarmBadge.className = "badge ok";
       alarmBadge.textContent = ALARM_CODES_MAP[0];
+      clearBtn.classList.remove("visible");
     }
 
     sr.getElementById("label-speed").textContent = typeof speed === "number" ? `Stufe: ${speed}` : "Stufe: —";
@@ -986,6 +1043,7 @@ class PluggitKwlCardEditor extends HTMLElement {
       reg_fan_speed: 324,
       reg_set_mode: 168,
       reg_filter_reset: 558,
+      reg_alarm_clear: 515,
       use_bitmask_mode: true,
       auto_manual_on_speed: true,
       show_servo_flow: false,
@@ -1109,6 +1167,10 @@ class PluggitKwlCardEditor extends HTMLElement {
             <input type="number" id="cfg-reg-reset" value="${this._config.reg_filter_reset}" />
           </div>
         </div>
+        <div class="row">
+          <label>Reg. Alarm Quittieren (prmSetAlarmNum, Standard: 515 / 40515)</label>
+          <input type="number" id="cfg-reg-alarm-clear" value="${this._config.reg_alarm_clear !== undefined ? this._config.reg_alarm_clear : 515}" />
+        </div>
         <div class="row-inline">
           <label>Als 32-Bit Array [wert, 0] senden (Function Code 0x10)</label>
           <input type="checkbox" id="cfg-32bit" ${this._config.use_32bit_array !== false ? "checked" : ""} />
@@ -1163,6 +1225,7 @@ class PluggitKwlCardEditor extends HTMLElement {
     bindVal("cfg-reg-speed", "reg_fan_speed", true);
     bindVal("cfg-reg-mode", "reg_set_mode", true);
     bindVal("cfg-reg-reset", "reg_filter_reset", true);
+    bindVal("cfg-reg-alarm-clear", "reg_alarm_clear", true);
     bindChk("cfg-32bit", "use_32bit_array");
     bindChk("cfg-bitmask", "use_bitmask_mode");
     bindChk("cfg-automan", "auto_manual_on_speed");

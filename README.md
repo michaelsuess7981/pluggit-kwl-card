@@ -19,6 +19,7 @@ Eine maßgeschneiderte, animierte **Lovelace Custom Card** für **Pluggit Wohnra
 - [Konfiguration & Visueller Editor](#konfiguration--visueller-editor)
 - [Technische Details zum Pluggit Modbus-Protokoll](#technische-details-zum-pluggit-modbus-protokoll)
 - [Fehlerbehebung (Troubleshooting)](#fehlerbehebung-troubleshooting)
+- [Changelog](CHANGELOG.md)
 
 ---
 
@@ -176,6 +177,7 @@ use_32bit_array: true
 reg_fan_speed: 324
 reg_set_mode: 168
 reg_filter_reset: 558
+reg_alarm_clear: 515
 use_bitmask_mode: true
 auto_manual_on_speed: true
 show_servo_flow: false
@@ -212,6 +214,7 @@ entities:
 | `reg_fan_speed` | `number` | `324` | Zielregister für die Lüfterstufe (`0–4`) |
 | `reg_set_mode` | `number` | `168` | Zielregister für den Betriebsmodus |
 | `reg_filter_reset` | `number` | `558` | Zielregister für den Filter-Reset |
+| `reg_alarm_clear` | `number` | `515` | Zielregister zum Quittieren aktiver Alarme (`40515` / `prmSetAlarmNum`) |
 | `show_servo_flow` | `boolean` | `false` | Blendet das Badge für *Servo Flow* (`Reg 424`) im Header ein oder aus |
 | `show_work_hours` | `boolean` | `true` | Zeigt die Gesamtbetriebsstunden (`Reg 624`) im Footer an |
 
@@ -265,3 +268,9 @@ Pluggit-Steuerungen (z. B. Avent P190 / P310 / P460) weisen beim Schreiben per M
   - Die Karte löst nach jedem Schreibbefehl automatisch ein `homeassistant.update_entity` aus. Je nach eingestelltem `scan_interval` und `delay` deiner Modbus-Konfiguration kann die Rückmeldung der Pluggit-Steuerung 1–5 Sekunden dauern.
 - **Alte Version nach Update sichtbar:**
   - Leere nach einem HACS-Update einmal den Browser-Cache mit `Strg + F5` (Windows/Linux) bzw. `Cmd + Shift + R` (macOS).
+
+---
+
+## Changelog
+
+Alle Änderungen und Versionshinweise findest du in der Datei [CHANGELOG.md](CHANGELOG.md).
